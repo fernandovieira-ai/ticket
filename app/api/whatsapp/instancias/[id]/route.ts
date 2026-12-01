@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { query, queryOne } from "@/lib/db";
-import { getEvolutionConfig } from "@/lib/whatsapp";
+import { getEvolutionConfig, generateWPPToken } from "@/lib/whatsapp";
 
 export async function GET(
   _req: NextRequest,
@@ -38,16 +38,20 @@ export async function DELETE(
   );
   if (!row) return NextResponse.json({ error: "Não encontrado" }, { status: 404 });
 
-  // Delete from Evolution API if configured
+  // Encerra a sessão no WPPConnect-Server (melhor esforço)
   const evo = await getEvolutionConfig(session.empresaId);
   if (evo) {
     try {
-      await fetch(`${evo.url}/instance/delete/${encodeURIComponent(row.nome_instancia)}`, {
-        method: "DELETE",
-        headers: { apikey: evo.key },
-      });
+      const token = await generateWPPToken(evo.url, evo.key, row.nome_instancia);
+      if (token) {
+        await fetch(`${evo.url}/api/${encodeURIComponent(row.nome_instancia)}/close-session`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(20_000),
+        });
+      }
     } catch {
-      // Ignore errors from Evolution API (may not exist there)
+      // Ignore errors from WPPConnect (sessão pode já não existir)
     }
   }
 

@@ -41,6 +41,7 @@ export async function POST(
     const statusRes = await fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/status-session`, {
       method: "GET",
       headers: { "Authorization": `Bearer ${token}` },
+      signal: AbortSignal.timeout(8_000),
     });
 
     let needsStart = false;
@@ -56,48 +57,62 @@ export async function POST(
       needsStart = true;
     }
 
-    // 3. Se necessário, iniciar a sessão
+    // 3. Se necessário, iniciar a sessão.
+    // Observação: waitQrCode:true trava/não retorna de forma confiável neste
+    // servidor (o QR é gerado mas fica preso em "Aguardando" até o auto-close
+    // de 60s). Disparamos sem esperar e fazemos polling curto pelo QR abaixo.
+    // Importante: sempre reenviamos a URL real do webhook aqui — antes isso ia
+    // vazio ("") e, a cada reconexão, apagava a config de webhook no servidor,
+    // o que impedia mensagens recebidas de chegar na aplicação.
     if (needsStart) {
-      await fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/start-session`, {
+      const baseUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
+      fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/start-session`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${token}`,
         },
         body: JSON.stringify({
-          webhook: "",
-          waitQrCode: true,
+          webhook: `${baseUrl}/api/whatsapp/webhook`,
+          waitQrCode: false,
         }),
-      });
-
-      // Aguardar 2 segundos para sessão inicializar
-      await new Promise(resolve => setTimeout(resolve, 2000));
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => {});
     }
 
-    // 4. Buscar QR Code atualizado
-    const res = await fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/status-session`, {
-      method: "GET",
-      headers: { "Authorization": `Bearer ${token}` },
-    });
+    // 4. Buscar QR Code com polling curto (até ~20s), já que a sessão
+    // demora alguns segundos para sair do estado CLOSED e gerar o QR.
+    let qrCode: string | null = null;
+    let lastStatus: string | undefined;
+    for (let tentativa = 0; tentativa < 10; tentativa++) {
+      if (tentativa > 0) await new Promise((resolve) => setTimeout(resolve, 2_000));
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
+      const res = await fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/status-session`, {
+        method: "GET",
+        headers: { "Authorization": `Bearer ${token}` },
+        signal: AbortSignal.timeout(8_000),
+      }).catch(() => null);
+
+      if (!res?.ok) continue;
+      const data = await res.json().catch(() => null);
+      lastStatus = data?.status;
+      if (data?.qrcode) {
+        qrCode = data.qrcode;
+        break;
+      }
+    }
+
+    if (!qrCode) {
       return NextResponse.json(
-        { error: `WPPConnect: ${err.message ?? res.statusText}` },
+        { error: `QR Code não ficou pronto a tempo (status: ${lastStatus ?? "desconhecido"}). Tente novamente.` },
         { status: 502 }
       );
     }
 
-    const data = await res.json();
-    // WPPConnect retorna data.qrcode com o QR code em base64
-    const qrCode = data.qrcode ?? null;
-
-    if (qrCode) {
-      await query(
-        `UPDATE whatsapp_instancias SET qr_code = $1, status = 'aguardando_qr' WHERE id = $2`,
-        [qrCode, id]
-      );
-    }
+    await query(
+      `UPDATE whatsapp_instancias SET qr_code = $1, status = 'aguardando_qr' WHERE id = $2`,
+      [qrCode, id]
+    );
 
     return NextResponse.json({ qr_code: qrCode, status: "aguardando_qr" });
   } catch {

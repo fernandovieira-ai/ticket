@@ -69,6 +69,7 @@ export async function POST(req: NextRequest) {
           message: textoPlano,
           isGroup: false,
         }),
+        signal: AbortSignal.timeout(20_000),
       }
     );
 

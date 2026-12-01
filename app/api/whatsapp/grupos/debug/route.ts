@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { query } from "@/lib/db";
-import { getEvolutionConfig } from "@/lib/whatsapp";
+import { getEvolutionConfig, generateWPPToken } from "@/lib/whatsapp";
 
 // GET /api/whatsapp/grupos/debug
 // Retorna instâncias conectadas e grupos disponíveis na Evolution API (sem salvar nada).
@@ -31,55 +31,34 @@ export async function GET() {
   for (const inst of instancias) {
     let grupos: unknown[] = [];
     let erroGrupos: string | null = null;
-    let numeroConectado: string | null = inst.numero;
 
-    // Tenta buscar o número conectado direto da Evolution API
-    try {
-      const infoResp = await fetch(
-        `${evo.url}/instance/fetchInstances`,
-        { headers: { apikey: evo.key } }
-      );
-      if (infoResp.ok) {
-        const lista = await infoResp.json() as Array<Record<string, unknown>>;
-        const found = lista.find(
-          (i) => (i.instance as Record<string, unknown>)?.instanceName === inst.nome_instancia
-        );
-        const owner = (found?.instance as Record<string, unknown>)?.owner as string | undefined;
-        if (owner) {
-          // owner vem como "5511999...@s.whatsapp.net" ou só o número
-          numeroConectado = owner.replace("@s.whatsapp.net", "").replace(/\D/g, "");
-          // Atualiza no banco se mudou
-          if (numeroConectado !== inst.numero) {
-            await query(
-              `UPDATE whatsapp_instancias SET numero = $1 WHERE id = $2`,
-              [numeroConectado, inst.id]
-            );
-          }
-        }
-      }
-    } catch {
-      // ignora, usa o que está no banco
-    }
-
-    // Busca grupos da instância
+    // Busca grupos da instância via WPPConnect-Server
     if (inst.status === "conectado") {
       try {
+        const token = await generateWPPToken(evo.url, evo.key, inst.nome_instancia);
+        if (!token) throw new Error("Não foi possível gerar token de autenticação");
+
         const resp = await fetch(
-          `${evo.url}/group/fetchAllGroups/${inst.nome_instancia}?getParticipants=false`,
-          { headers: { apikey: evo.key } }
+          `${evo.url}/api/${encodeURIComponent(inst.nome_instancia)}/all-groups`,
+          { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) }
         );
         if (resp.ok) {
           const data = await resp.json();
-          grupos = Array.isArray(data) ? data.map((g: Record<string, unknown>) => ({
-            jid:         g.id,
-            nome:        g.subject,
-            descricao:   g.desc ?? null,
-            membros:     g.size ?? 0,
-            foto:        g.pictureUrl ?? null,
-            criado_em:   g.creation ? new Date((g.creation as number) * 1000).toISOString() : null,
-          })) : [];
+          const lista: Array<Record<string, unknown>> = Array.isArray(data) ? data : (data.response ?? []);
+          grupos = lista.filter((g) => g.isGroup).map((g: Record<string, unknown>) => {
+            const idObj = g.id as { _serialized?: string } | string | undefined;
+            const metadata = g.groupMetadata as { desc?: string; participants?: unknown[] } | undefined;
+            const contact = g.contact as { profilePicThumbObj?: { eurl?: string } } | undefined;
+            return {
+              jid:       typeof idObj === "string" ? idObj : idObj?._serialized ?? "",
+              nome:      g.name,
+              descricao: metadata?.desc ?? null,
+              membros:   metadata?.participants?.length ?? 0,
+              foto:      contact?.profilePicThumbObj?.eurl ?? null,
+            };
+          });
         } else {
-          erroGrupos = `Evolution retornou ${resp.status}`;
+          erroGrupos = `WPPConnect retornou ${resp.status}`;
         }
       } catch (err) {
         erroGrupos = err instanceof Error ? err.message : "Erro ao buscar grupos";
@@ -92,7 +71,7 @@ export async function GET() {
       instancia: {
         id:             inst.id,
         nome:           inst.nome_instancia,
-        numero:         numeroConectado,
+        numero:         inst.numero,
         status:         inst.status,
       },
       total_grupos: grupos.length,

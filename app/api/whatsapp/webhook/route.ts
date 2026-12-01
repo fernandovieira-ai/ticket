@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { query, queryOne, transaction } from "@/lib/db";
 import { gerarEmbedding } from "@/lib/ia";
-import { getEvolutionConfig, notificarWhatsappRespostaCliente } from "@/lib/whatsapp";
+import { getEvolutionConfig, generateWPPToken, notificarWhatsappRespostaCliente } from "@/lib/whatsapp";
 import type { PoolClient } from "pg";
 
 interface NotifRespostaCtx {
@@ -458,17 +458,23 @@ async function executarAutoreply(ctx: AutoReplyCtx): Promise<void> {
   );
   if (!instanciaRow) return;
 
-  const apiUrl = `${evolutionCfg.url}/message/sendText/${instanciaRow.nome_instancia}`;
   const respostaTexto = resultado.resposta_template;
 
   try {
-    await fetch(apiUrl, {
+    const token = await generateWPPToken(evolutionCfg.url, evolutionCfg.key, instanciaRow.nome_instancia);
+    if (!token) throw new Error("Não foi possível gerar token de autenticação WPPConnect");
+
+    const resp = await fetch(`${evolutionCfg.url}/api/${instanciaRow.nome_instancia}/send-message`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", apikey: evolutionCfg.key },
-      body: JSON.stringify({ number: ctx.groupJid, text: respostaTexto }),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ phone: ctx.groupJid, message: respostaTexto, isGroup: true }),
+      signal: AbortSignal.timeout(20_000),
     });
+    if (!resp.ok) {
+      throw new Error(`WPPConnect retornou ${resp.status}: ${await resp.text().catch(() => "")}`);
+    }
   } catch (err) {
-    console.error("[autoreply] Falha ao enviar para Evolution:", err);
+    console.error("[autoreply] Falha ao enviar para WPPConnect:", err);
     return;
   }
 

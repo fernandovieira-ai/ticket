@@ -19,6 +19,7 @@ export async function generateWPPToken(
     const res = await fetch(`${baseUrl}/api/${session}/${secretKey}/generate-token`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -205,6 +206,7 @@ async function enviarMensagem(
       message: texto,
       isGroup: false,
     }),
+    signal: AbortSignal.timeout(20_000),
   });
 
   if (!resp.ok) {

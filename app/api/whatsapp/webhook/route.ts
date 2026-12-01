@@ -27,6 +27,14 @@ function san(value: string | null | undefined): string | null {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
+
+    // Log temporário: registra o payload bruto pra confirmar o formato real
+    // enviado pelo WPPConnect-Server (o parsing abaixo ainda espera o formato
+    // da Evolution API). Remover depois de confirmar e corrigir o parsing.
+    query(`INSERT INTO whatsapp_webhook_log (corpo) VALUES ($1)`, [JSON.stringify(body)]).catch(
+      (err) => console.error("[webhook] Falha ao logar payload bruto:", err),
+    );
+
     const { event, instance, data } = body;
 
     if (!event || !instance) {

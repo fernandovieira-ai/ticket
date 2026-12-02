@@ -22,20 +22,83 @@ function san(value: string | null | undefined): string | null {
   return value.replace(/[^\x00-\xFF]/g, "");
 }
 
-// Evolution API sends webhook events to this endpoint
-// Configure in Evolution API: webhookUrl = https://yourdomain.com/api/whatsapp/webhook
+// Tipos de mensagem do evento 'onmessage' do WPPConnect que de fato carregam conteúdo
+// relevante. O resto (ciphertext, e2e_notification, notification_template, gp2 etc.) são
+// eventos de protocolo/sistema do WhatsApp, não mensagens reais de alguém.
+const TIPOS_WPPCONNECT_TRATADOS = new Set([
+  "chat", "image", "album", "ptt", "audio", "video", "document", "sticker",
+]);
+
+// Normaliza o payload bruto do evento 'onmessage' do WPPConnect-Server para o formato
+// interno que o resto deste arquivo já usa: key.remoteJid / key.participant / key.id /
+// key.fromMe, message.conversation, pushName. Isso evita reescrever toda a lógica de
+// processamento (ticket, grupo, autoreply) que já lida corretamente com esse formato.
+//
+// Confirmado contra payloads reais capturados em whatsapp_webhook_log (não é o formato
+// da Evolution API, que este endpoint esperava antes).
+function normalizarMensagemWPPConnect(raw: Record<string, unknown>): Record<string, unknown> | null {
+  const tipoBruto = raw.type as string | undefined;
+  if (!tipoBruto || !TIPOS_WPPCONNECT_TRATADOS.has(tipoBruto)) return null;
+
+  const chatId = (raw.chatId as string) ?? (raw.from as string) ?? null;
+  if (!chatId) return null;
+
+  const isGroup = Boolean(raw.isGroupMsg) || chatId.endsWith("@g.us");
+  const participant = isGroup ? ((raw.author as string) ?? null) : null;
+  const sender = (raw.sender as Record<string, unknown>) ?? {};
+  const pushName = san((sender.pushname as string) ?? (raw.notifyName as string) ?? null);
+
+  // Resolve o telefone real do remetente. O WhatsApp vem migrando pra um identificador
+  // opaco "@lid" em vez do telefone no JID; quando isso acontece, o WPPConnect ainda traz
+  // o telefone formatado em sender.formattedName pra contatos pessoais (pra contatos
+  // "business" verificados, como os próprios atendentes DRF, formattedName vem com o nome
+  // em vez do telefone — nesse caso numeroResolvido fica null, o que é esperado: contato
+  // de grupo não precisa de telefone resolvido, só mensagem individual/ticket precisa).
+  const jidParaNumero = participant ?? chatId;
+  let numeroResolvido: string | null = null;
+  if (jidParaNumero.endsWith("@lid")) {
+    const formatted = sender.formattedName as string | undefined;
+    const digits = formatted ? formatted.replace(/\D/g, "") : "";
+    numeroResolvido = digits || null;
+  } else {
+    const digits = jidParaNumero.replace(/@.*/, "").replace(/\D/g, "");
+    numeroResolvido = digits || null;
+  }
+
+  return {
+    key: {
+      remoteJid: chatId,
+      participant,
+      id: ((raw.id as string) ?? "").slice(0, 100) || null,
+      fromMe: Boolean(raw.fromMe),
+    },
+    message: {
+      conversation: tipoBruto === "chat" ? ((raw.body as string) ?? (raw.content as string) ?? null) : null,
+    },
+    pushName,
+    _tipoBruto: tipoBruto,
+    _numeroResolvido: numeroResolvido,
+    _quotedMessageId: ((raw.quotedMsgId as string) ?? "").slice(0, 100) || null,
+    _quotedParticipant: (raw.quotedParticipant as string) ?? null,
+  };
+}
+
+// Este endpoint recebe os webhooks do WPPConnect-Server (sessão identificada pelo campo
+// "session"; o nome "instance"/Evolution API foi mantido como alias por compatibilidade,
+// mas não é mais o que chega de verdade — ver normalizarMensagemWPPConnect acima).
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
-    // Log temporário: registra o payload bruto pra confirmar o formato real
-    // enviado pelo WPPConnect-Server (o parsing abaixo ainda espera o formato
-    // da Evolution API). Remover depois de confirmar e corrigir o parsing.
+    // Log temporário: registra o payload bruto de todo webhook recebido. Mantido como
+    // rede de segurança pra investigar formatos novos/inesperados; não remover sem avisar.
     query(`INSERT INTO whatsapp_webhook_log (corpo) VALUES ($1)`, [JSON.stringify(body)]).catch(
       (err) => console.error("[webhook] Falha ao logar payload bruto:", err),
     );
 
-    const { event, instance, data } = body;
+    const event = body.event as string | undefined;
+    const instance = (body.instance as string | undefined) ?? (body.session as string | undefined);
+    const data = body.data;
 
     if (!event || !instance) {
       return NextResponse.json({ ok: true });
@@ -82,30 +145,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    // Handle incoming messages
-    if (event === "messages.upsert") {
-      const messages = Array.isArray(data?.messages) ? data.messages : [data];
-      for (const msg of messages) {
-        const remoteJid = (msg as Record<string, unknown>)?.key
-          ? (((msg as Record<string, unknown>).key as Record<string, unknown>)
-              ?.remoteJid as string)
-          : null;
+    // Handle incoming messages — evento real do WPPConnect-Server é "onmessage", com a
+    // mensagem nos campos de nível raiz do body (sem wrapper "data.messages[]" como na
+    // Evolution API). Cada webhook traz exatamente UMA mensagem.
+    if (event === "onmessage") {
+      const msg = normalizarMensagemWPPConnect(body);
+      if (!msg) return NextResponse.json({ ok: true }); // tipo de evento sem conteúdo util (ver TIPOS_WPPCONNECT_TRATADOS)
 
-        if (remoteJid?.endsWith("@g.us")) {
-          await processarMensagemGrupo(
-            instancia,
-            msg as Record<string, unknown>,
+      const key = msg.key as Record<string, unknown>;
+      if (key.fromMe) return NextResponse.json({ ok: true }); // ignora eco de mensagens que o próprio sistema enviou
+
+      const remoteJid = key.remoteJid as string;
+      if (remoteJid?.endsWith("@g.us")) {
+        await processarMensagemGrupo(instancia, msg);
+      } else {
+        let notifCtx: NotifRespostaCtx | null = null;
+        await transaction(async (client) => {
+          notifCtx = await processarMensagemEntrada(instancia, msg, client);
+        });
+        if (notifCtx) {
+          notificarWhatsappRespostaCliente(notifCtx).catch((err) =>
+            console.error("[webhook] Erro ao notificar operador sobre resposta cliente:", err),
           );
-        } else {
-          let notifCtx: NotifRespostaCtx | null = null;
-          await transaction(async (client) => {
-            notifCtx = await processarMensagemEntrada(instancia, msg, client);
-          });
-          if (notifCtx) {
-            notificarWhatsappRespostaCliente(notifCtx).catch((err) =>
-              console.error("[webhook] Erro ao notificar operador sobre resposta cliente:", err),
-            );
-          }
         }
       }
       return NextResponse.json({ ok: true });
@@ -130,7 +191,6 @@ async function processarMensagemEntrada(
     params?: unknown[],
   ) => (await q<T>(sql, params))[0] ?? null;
 
-  // Evolution message structure
   const key = msg.key as Record<string, unknown> | undefined;
   if (!key || key.fromMe) return null; // Ignore messages sent by us
 
@@ -138,7 +198,12 @@ async function processarMensagemEntrada(
   const remoteJid = key.remoteJid as string;
   if (!remoteJid || remoteJid.endsWith("@g.us")) return null; // Groups are handled by processarMensagemGrupo
 
-  const numero = remoteJid.replace("@s.whatsapp.net", "").replace(/\D/g, "");
+  // Preferir o número já resolvido pelo normalizador (cobre o caso de JID "@lid", que não
+  // tem o telefone diretamente). Sem fallback pra remoteJid cru quando o JID é "@lid", pois
+  // nesse formato ele não é o telefone — contato não identificável, mensagem é ignorada.
+  const numeroResolvido = (msg._numeroResolvido as string | null | undefined) ?? null;
+  const numero = numeroResolvido ?? (remoteJid.endsWith("@lid") ? null : remoteJid.replace(/@.*/, "").replace(/\D/g, ""));
+  if (!numero) return null; // não foi possível identificar o telefone do contato
   const pushName = san((msg.pushName as string) ?? null);
 
   const message = msg.message as Record<string, unknown> | undefined;
@@ -558,32 +623,28 @@ async function _processarMensagemGrupoTx(
 
   // Extrai texto da mensagem
   const message = msg.message as Record<string, unknown> | undefined;
-  const conteudo = san(
-    (message?.conversation as string) ??
-      ((message?.extendedTextMessage as Record<string, unknown>)
-        ?.text as string) ??
-      null,
-  );
+  const conteudo = san((message?.conversation as string) ?? null);
 
-  // Determina tipo da mensagem
+  // Determina tipo da mensagem a partir do tipo bruto do WPPConnect (ver
+  // normalizarMensagemWPPConnect) — não existe mais o formato aninhado da Evolution API
+  // (message.imageMessage etc.).
+  const tipoBruto = msg._tipoBruto as string | undefined;
   let tipo = "texto";
   if (!conteudo) {
-    if (message?.imageMessage) tipo = "imagem";
-    else if (message?.audioMessage || message?.pttMessage) tipo = "audio";
-    else if (message?.videoMessage) tipo = "video";
-    else if (message?.documentMessage) tipo = "documento";
-    else if (message?.stickerMessage) tipo = "sticker";
+    if (tipoBruto === "image" || tipoBruto === "album") tipo = "imagem";
+    else if (tipoBruto === "ptt" || tipoBruto === "audio") tipo = "audio";
+    else if (tipoBruto === "video") tipo = "video";
+    else if (tipoBruto === "document") tipo = "documento";
+    else if (tipoBruto === "sticker") tipo = "sticker";
     else return null;
   }
 
   const remetenteJid = participantJid ?? groupJid;
   const remetenteNome = san((msg.pushName as string) ?? null);
 
-  // Captura reply/citação enviada pela Evolution API (contextInfo)
-  const contextInfo = (message?.extendedTextMessage as Record<string, unknown>)
-    ?.contextInfo as Record<string, unknown> | undefined;
-  const quotedMessageId = (contextInfo?.stanzaId as string) ?? null;
-  const quotedRemetenteJid = (contextInfo?.participant as string) ?? null;
+  // Captura reply/citação (campos de nível raiz do WPPConnect, ver normalizarMensagemWPPConnect)
+  const quotedMessageId = (msg._quotedMessageId as string) ?? null;
+  const quotedRemetenteJid = (msg._quotedParticipant as string) ?? null;
 
   const [msgSalva] = await q<{ id: string }>(
     `INSERT INTO whatsapp_grupos_mensagens

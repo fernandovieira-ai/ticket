@@ -249,6 +249,11 @@ const MENU: MenuItem[] = [
         icon: <BarChart2 size={13} />,
       },
       {
+        label: "Atendimento",
+        href: "/painel/whatsapp/atendimento",
+        icon: <Timer size={13} />,
+      },
+      {
         label: "Base de Conhecimento",
         href: "/painel/whatsapp/base-conhecimento",
         icon: <Bot size={13} />,

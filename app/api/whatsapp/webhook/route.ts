@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { query, queryOne, transaction } from "@/lib/db";
 import { gerarEmbedding } from "@/lib/ia";
 import { getEvolutionConfig, generateWPPToken, notificarWhatsappRespostaCliente } from "@/lib/whatsapp";
+import { registrarMensagemEmChamado, classificarAssuntoSemantico } from "@/lib/chamados-atendimento";
 import type { PoolClient } from "pg";
 
 interface NotifRespostaCtx {
@@ -92,7 +93,9 @@ export async function POST(req: NextRequest) {
 
     // Log temporário: registra o payload bruto de todo webhook recebido. Mantido como
     // rede de segurança pra investigar formatos novos/inesperados; não remover sem avisar.
-    query(`INSERT INTO whatsapp_webhook_log (corpo) VALUES ($1)`, [JSON.stringify(body)]).catch(
+    // Sanitizado porque o banco é LATIN1 — emoji/caracteres fora de Latin-1 no payload
+    // (comuns em mensagem/nome/status real do WhatsApp) quebravam esse INSERT.
+    query(`INSERT INTO whatsapp_webhook_log (corpo) VALUES ($1)`, [san(JSON.stringify(body))]).catch(
       (err) => console.error("[webhook] Falha ao logar payload bruto:", err),
     );
 
@@ -424,25 +427,35 @@ async function processarMensagemGrupo(
 
   if (!groupJid || !messageId) return;
 
-  let autoReplyCtx: AutoReplyCtx | null = null;
-
-  await transaction(async (client) => {
-    autoReplyCtx = await _processarMensagemGrupoTx(
+  const resultado = await transaction((client) =>
+    _processarMensagemGrupoTx(
       client,
       instancia,
       msg,
       groupJid,
       participantJid,
       messageId,
-    );
-  });
+    ),
+  );
 
-  // Autoreply fora da transação para não segurar a conexão durante chamadas HTTP
-  if (autoReplyCtx) {
-    executarAutoreply(autoReplyCtx).catch((err) =>
+  // Autoreply e classificação semântica fora da transação — não devem
+  // segurar a conexão durante chamadas HTTP/API externa.
+  if (resultado?.autoReply) {
+    executarAutoreply(resultado.autoReply).catch((err) =>
       console.error("[autoreply] Erro inesperado:", err),
     );
   }
+  if (resultado?.classificarAssunto) {
+    const { chamadoId, empresaId, texto } = resultado.classificarAssunto;
+    classificarAssuntoSemantico(chamadoId, empresaId, texto).catch((err) =>
+      console.error("[chamados-atendimento] Erro na classificação semântica:", err),
+    );
+  }
+}
+
+interface ProcessarMensagemGrupoResultado {
+  autoReply: AutoReplyCtx | null;
+  classificarAssunto: { chamadoId: string; empresaId: string; texto: string } | null;
 }
 
 interface AutoReplyCtx {
@@ -580,7 +593,8 @@ async function _processarMensagemGrupoTx(
   groupJid: string,
   participantJid: string | null,
   messageId: string,
-): Promise<AutoReplyCtx | null> {
+): Promise<ProcessarMensagemGrupoResultado | null> {
+  const agora = new Date();
   const q = <T = Record<string, unknown>>(sql: string, params?: unknown[]) =>
     client.query(sql, params).then((r) => r.rows as T[]);
   const q1 = async <T = Record<string, unknown>>(
@@ -680,6 +694,24 @@ async function _processarMensagemGrupoTx(
     [instancia.empresa_id, remetenteJid],
   );
 
+  // Mantém o chamado (sessão de 60min) em andamento do grupo — mesma
+  // transação, ver lib/chamados-atendimento.ts. Roda pra toda mensagem
+  // (texto ou mídia), igual ao protótipo original contava qualquer linha.
+  const { chamadoId, assuntosParaClassificarSemantica } = await registrarMensagemEmChamado({
+    client,
+    empresaId: instancia.empresa_id,
+    grupoId: grupo.id,
+    remetenteJid,
+    remetenteNome,
+    conteudo,
+    criadoEm: agora,
+    isOperador: !!operador,
+    operadorId: operador?.id ?? null,
+  });
+  const classificarAssunto = assuntosParaClassificarSemantica
+    ? { chamadoId, empresaId: instancia.empresa_id, texto: assuntosParaClassificarSemantica }
+    : null;
+
   if (operador) {
     if (quotedMessageId) {
       await q(
@@ -709,7 +741,8 @@ async function _processarMensagemGrupoTx(
          AND respondido_em  IS NULL`,
       [msgSalva.id, operador.id, grupo.id],
     );
-    return null; // Mensagem de operador não dispara autoreply
+    // Mensagem de operador não dispara autoreply, mas pode ter classificação pendente
+    return { autoReply: null, classificarAssunto };
   } else {
     if (tipo === "texto" && conteudo) {
       const [interacao] = await q<{ id: string }>(
@@ -726,18 +759,21 @@ async function _processarMensagemGrupoTx(
         ],
       );
       // Retorna contexto para o autoreply processar após a transação
-      return interacao
-        ? {
-            interacaoId: interacao.id,
-            grupoId: grupo.id,
-            groupJid,
-            conteudo,
-            empresaId: instancia.empresa_id,
-            instanciaId: instancia.id,
-          }
-        : null;
+      return {
+        autoReply: interacao
+          ? {
+              interacaoId: interacao.id,
+              grupoId: grupo.id,
+              groupJid,
+              conteudo,
+              empresaId: instancia.empresa_id,
+              instanciaId: instancia.id,
+            }
+          : null,
+        classificarAssunto,
+      };
     }
   }
 
-  return null;
+  return { autoReply: null, classificarAssunto };
 }

@@ -74,10 +74,15 @@ export async function POST(req: NextRequest) {
   let fotosCarregadas = 0;
 
   for (const g of grupos) {
-    if (!g.id?.endsWith("@g.us") || !g.subject) continue;
+    if (!g.id?.endsWith("@g.us")) continue;
 
-    // Coluna whatsapp_grupos.nome é varchar(200)
-    const nome = (latin1safe(g.subject) ?? g.subject).substring(0, 200);
+    // Logo após reconectar, o Baileys ainda não tem o nome (subject) de todos os
+    // grupos em cache — com centenas de grupos isso pode levar minutos para
+    // completar. Em vez de descartar o grupo quando subject vem vazio (perdendo-o
+    // da sincronização), manda nome vazio e deixa o SQL abaixo decidir: mantém o
+    // nome já salvo de uma sincronização anterior, ou usa o JID como fallback
+    // só na primeira vez (nunca descarta o grupo).
+    const nome = g.subject ? (latin1safe(g.subject) ?? g.subject).substring(0, 200) : "";
     const fotoUrl = latin1safe(g.pictureUrl);
     if (fotoUrl) fotosCarregadas++;
 
@@ -95,9 +100,15 @@ export async function POST(req: NextRequest) {
     const rows = await query<{ inserted: boolean }>(
       `INSERT INTO whatsapp_grupos
          (empresa_id, instancia_id, group_jid, nome, descricao, foto_url, total_membros, sincronizado_em)
-       SELECT $1::uuid, $2::uuid, u.group_jid, u.nome, u.descricao, u.foto_url, u.total_membros, NOW()
+       SELECT $1::uuid, $2::uuid, u.group_jid,
+              -- subject vazio (Baileys ainda sem cache do nome): mantém o nome já
+              -- salvo antes, senão usa o JID como fallback só na primeira vez.
+              COALESCE(NULLIF(u.nome, ''), existente.nome, regexp_replace(u.group_jid, '@g\.us$', '')),
+              u.descricao, u.foto_url, u.total_membros, NOW()
        FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::int[])
          AS u(group_jid, nome, descricao, foto_url, total_membros)
+       LEFT JOIN whatsapp_grupos existente
+         ON existente.instancia_id = $2::uuid AND existente.group_jid = u.group_jid
        ON CONFLICT (instancia_id, group_jid) DO UPDATE SET
          nome = EXCLUDED.nome,
          descricao = EXCLUDED.descricao,

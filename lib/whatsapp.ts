@@ -2,37 +2,13 @@ import { query, queryOne } from "@/lib/db";
 
 export interface EvolutionConfig {
   url: string;
-  key: string; // SECRET_KEY do WPPConnect (THISISMYSECURETOKEN)
+  key: string; // apikey da Evolution API (AUTHENTICATION_API_KEY)
   instance: string;
 }
 
 /**
- * Gera token de autenticação temporário para WPPConnect.
- * O token é gerado a cada requisição usando a SECRET_KEY.
- */
-export async function generateWPPToken(
-  baseUrl: string,
-  secretKey: string,
-  session: string,
-): Promise<string | null> {
-  try {
-    const res = await fetch(`${baseUrl}/api/${session}/${secretKey}/generate-token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data.token ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Returns WPPConnect API config for a given empresa_id.
+ * Returns Evolution API config for a given empresa_id.
  * Priority: DB value > environment variable.
- * (Interface mantém nome EvolutionConfig por compatibilidade)
  */
 export async function getEvolutionConfig(
   empresaId: string,
@@ -67,9 +43,9 @@ export async function getEvolutionConfig(
 }
 
 /**
- * Normaliza número de telefone para o formato esperado pela WPPConnect API.
+ * Normaliza número de telefone para o formato esperado pela Evolution API.
  * Remove caracteres não-dígitos e adiciona o DDI 55 (Brasil) se ausente.
- * WPPConnect NÃO requer '@s.whatsapp.net' — usa apenas os dígitos.
+ * A Evolution API aceita apenas os dígitos, sem '@s.whatsapp.net'.
  *
  * Exemplos:
  *   "(34) 9 9193-1617"  → "5534991931617"
@@ -164,8 +140,14 @@ async function aguardarLimite(instancia: string): Promise<void> {
 }
 
 /**
- * Envia mensagem WhatsApp via WPPConnect para um número,
+ * Envia mensagem WhatsApp via Evolution API para um número,
  * respeita o rate limit e persiste o registro em whatsapp_mensagens.
+ *
+ * isSendFailure sempre retorna false: a Evolution API (Baileys) não
+ * expõe, na resposta do sendText, um sinal por-mensagem equivalente ao
+ * isSendFailure do WPPConnect para número inválido/sem WhatsApp — se o
+ * número for inválido, ela normalmente já responde com erro HTTP/status,
+ * tratado abaixo. Mantido no retorno só por compatibilidade com quem chama.
  */
 async function enviarMensagem(
   config: EvolutionConfig,
@@ -189,53 +171,42 @@ async function enviarMensagem(
     throw new Error(`Número inválido: ${numero} (tamanho: ${numero.length})`);
   }
 
-  const token = await generateWPPToken(config.url, config.key, config.instance);
-  if (!token) {
-    throw new Error("Não foi possível gerar token de autenticação WPPConnect");
-  }
-
-  const apiUrl = `${config.url}/api/${config.instance}/send-message`;
+  const apiUrl = `${config.url}/message/sendText/${config.instance}`;
   const resp = await fetch(apiUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
+      apikey: config.key,
     },
     body: JSON.stringify({
-      phone: numero,
-      message: texto,
-      isGroup: false,
+      number: numero,
+      text: texto,
     }),
     signal: AbortSignal.timeout(20_000),
   });
 
   if (!resp.ok) {
     const errorText = await resp.text().catch(() => "Sem resposta");
-    console.error("[WhatsApp] ❌ WPPConnect API erro HTTP:", {
+    console.error("[WhatsApp] ❌ Evolution API erro HTTP:", {
       status: resp.status,
       statusText: resp.statusText,
       body: errorText.substring(0, 500),
       numero,
     });
-    throw new Error(`WPPConnect API HTTP ${resp.status}: ${resp.statusText}`);
+    throw new Error(`Evolution API HTTP ${resp.status}: ${resp.statusText}`);
   }
 
   let messageId: string | null = null;
-  let isSendFailure = false;
+  const isSendFailure = false;
   try {
     const json = (await resp.json()) as Record<string, unknown>;
-    if (json.status === "error" || json.error) {
-      throw new Error(`WPPConnect API error: ${JSON.stringify(json)}`);
+    if (json.status === "ERROR" || json.error) {
+      throw new Error(`Evolution API error: ${JSON.stringify(json)}`);
     }
-    const responseArray = json.response as Array<Record<string, unknown>>;
-    const firstMsg = responseArray?.[0];
-    messageId = (firstMsg?.id as string) ?? null;
-    isSendFailure = (firstMsg?.isSendFailure as boolean) === true;
-    if (isSendFailure) {
-      console.warn("[WhatsApp] ⚠️  isSendFailure=true para:", numero);
-    }
+    const key = json.key as Record<string, unknown> | undefined;
+    messageId = (key?.id as string) ?? null;
   } catch (err) {
-    if (err instanceof Error && err.message.includes("WPPConnect API error")) {
+    if (err instanceof Error && err.message.includes("Evolution API error")) {
       throw err;
     }
     console.warn("[WhatsApp] ⚠️  Response não é JSON válido (mensagem pode ter sido enviada)");
@@ -329,15 +300,15 @@ export async function notificarWhatsappNovoTicket(params: {
   });
 
   try {
-    // ETAPA 1: Buscar Config WPPConnect API
+    // ETAPA 1: Buscar Config Evolution API
     const config = await getEvolutionConfig(params.empresaId);
     if (!config) {
-      console.error('[WhatsApp] ❌ Config WPPConnect API não encontrada', {
+      console.error('[WhatsApp] ❌ Config Evolution API não encontrada', {
         empresaId: params.empresaId,
       });
       return;
     }
-    console.log('[WhatsApp] ✅ Config WPPConnect encontrada');
+    console.log('[WhatsApp] ✅ Config Evolution API encontrada');
 
     // ETAPA 2: Verificar e garantir colunas
     const hasColumns = await verificarColunasContatos();
@@ -468,7 +439,7 @@ export async function notificarWhatsappChamadosAtrasados(
   try {
     const config = await getEvolutionConfig(empresaId);
     if (!config) {
-      console.warn("[WhatsApp-Atraso] Config WPPConnect não encontrada para empresa %s", empresaId);
+      console.warn("[WhatsApp-Atraso] Config Evolution API não encontrada para empresa %s", empresaId);
       return resultado;
     }
 

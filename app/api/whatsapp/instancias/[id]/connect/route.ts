@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { query, queryOne } from "@/lib/db";
-import { getEvolutionConfig, generateWPPToken } from "@/lib/whatsapp";
+import { getEvolutionConfig } from "@/lib/whatsapp";
 
 export async function POST(
   _req: NextRequest,
@@ -19,92 +19,58 @@ export async function POST(
   );
   if (!row) return NextResponse.json({ error: "Não encontrado" }, { status: 404 });
 
-  const wpp = await getEvolutionConfig(session.empresaId);
-  if (!wpp) {
+  const evo = await getEvolutionConfig(session.empresaId);
+  if (!evo) {
     return NextResponse.json(
-      { error: "WPPConnect não configurado. Acesse Configurações > WhatsApp > API para configurar." },
+      { error: "Evolution API não configurada. Acesse Configurações > WhatsApp > API para configurar." },
       { status: 503 }
     );
   }
 
+  // Registra webhook URL na Evolution API (garantia antes de conectar) — sempre
+  // reenviado aqui para não depender de ter sido configurado manualmente antes.
+  const baseUrl = (process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000").replace(/\/$/, "");
   try {
-    // 1. Gerar token temporário usando SECRET_KEY
-    const token = await generateWPPToken(wpp.url, wpp.key, row.nome_instancia);
-    if (!token) {
+    await fetch(`${evo.url}/webhook/set/${encodeURIComponent(row.nome_instancia)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: evo.key },
+      body: JSON.stringify({
+        webhook: {
+          enabled: true,
+          url: `${baseUrl}/api/whatsapp/webhook`,
+          webhookByEvents: false,
+          webhookBase64: false,
+          events: ["MESSAGES_UPSERT", "CONNECTION_UPDATE", "QRCODE_UPDATED"],
+        },
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    // Ignora falha no registro do webhook — não impede conexão
+  }
+
+  try {
+    const res = await fetch(`${evo.url}/instance/connect/${encodeURIComponent(row.nome_instancia)}`, {
+      method: "GET",
+      headers: { apikey: evo.key },
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
       return NextResponse.json(
-        { error: "Não foi possível gerar token de autenticação" },
+        { error: `Evolution API: ${err.message ?? res.statusText}` },
         { status: 502 }
       );
     }
 
-    // 2. Verificar status atual da sessão
-    const statusRes = await fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/status-session`, {
-      method: "GET",
-      headers: { "Authorization": `Bearer ${token}` },
-      signal: AbortSignal.timeout(8_000),
-    });
-
-    let needsStart = false;
-
-    if (statusRes.ok) {
-      const statusData = await statusRes.json();
-      // Se está CLOSED ou não tem QR code, precisa iniciar sessão
-      if (statusData.status === "CLOSED" || !statusData.qrcode) {
-        needsStart = true;
-      }
-    } else {
-      // Se deu erro (sessão não existe), precisa criar
-      needsStart = true;
-    }
-
-    // 3. Se necessário, iniciar a sessão.
-    // Observação: waitQrCode:true trava/não retorna de forma confiável neste
-    // servidor (o QR é gerado mas fica preso em "Aguardando" até o auto-close
-    // de 60s). Disparamos sem esperar e fazemos polling curto pelo QR abaixo.
-    // Importante: sempre reenviamos a URL real do webhook aqui — antes isso ia
-    // vazio ("") e, a cada reconexão, apagava a config de webhook no servidor,
-    // o que impedia mensagens recebidas de chegar na aplicação.
-    if (needsStart) {
-      const baseUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
-      fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/start-session`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          webhook: `${baseUrl}/api/whatsapp/webhook`,
-          waitQrCode: false,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      }).catch(() => {});
-    }
-
-    // 4. Buscar QR Code com polling curto (até ~20s), já que a sessão
-    // demora alguns segundos para sair do estado CLOSED e gerar o QR.
-    let qrCode: string | null = null;
-    let lastStatus: string | undefined;
-    for (let tentativa = 0; tentativa < 10; tentativa++) {
-      if (tentativa > 0) await new Promise((resolve) => setTimeout(resolve, 2_000));
-
-      const res = await fetch(`${wpp.url}/api/${encodeURIComponent(row.nome_instancia)}/status-session`, {
-        method: "GET",
-        headers: { "Authorization": `Bearer ${token}` },
-        signal: AbortSignal.timeout(8_000),
-      }).catch(() => null);
-
-      if (!res?.ok) continue;
-      const data = await res.json().catch(() => null);
-      lastStatus = data?.status;
-      if (data?.qrcode) {
-        qrCode = data.qrcode;
-        break;
-      }
-    }
+    const data = await res.json();
+    // data.base64 contém o QR code em base64
+    const qrCode = data.base64 ?? data.qrcode?.base64 ?? null;
 
     if (!qrCode) {
       return NextResponse.json(
-        { error: `QR Code não ficou pronto a tempo (status: ${lastStatus ?? "desconhecido"}). Tente novamente.` },
+        { error: "QR Code não retornado pela Evolution API. Tente novamente." },
         { status: 502 }
       );
     }
@@ -117,7 +83,7 @@ export async function POST(
     return NextResponse.json({ qr_code: qrCode, status: "aguardando_qr" });
   } catch {
     return NextResponse.json(
-      { error: "Não foi possível conectar ao WPPConnect" },
+      { error: "Não foi possível conectar ao Evolution API" },
       { status: 502 }
     );
   }

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { query, queryOne } from "@/lib/db";
-import { getEvolutionConfig, generateWPPToken, normalizarTelefone } from "@/lib/whatsapp";
+import { getEvolutionConfig, normalizarTelefone } from "@/lib/whatsapp";
 
 export async function POST(req: NextRequest) {
   const session = await getSession();
@@ -46,28 +46,18 @@ export async function POST(req: NextRequest) {
   const numeroNormalizado = normalizarTelefone(numero);
   const textoPlano = mensagem.replace(/<[^>]*>/g, "").trim();
 
-  // Gera token WPPConnect
-  const token = await generateWPPToken(evo.url, evo.key, instancia.nome_instancia);
-  if (!token) {
-    return NextResponse.json(
-      { error: "Não foi possível autenticar no WPPConnect. Verifique a configuração." },
-      { status: 502 },
-    );
-  }
-
   try {
     const res = await fetch(
-      `${evo.url}/api/${instancia.nome_instancia}/send-message`,
+      `${evo.url}/message/sendText/${instancia.nome_instancia}`,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          apikey: evo.key,
         },
         body: JSON.stringify({
-          phone: numeroNormalizado,
-          message: textoPlano,
-          isGroup: false,
+          number: numeroNormalizado,
+          text: textoPlano,
         }),
         signal: AbortSignal.timeout(20_000),
       }
@@ -76,14 +66,13 @@ export async function POST(req: NextRequest) {
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       return NextResponse.json(
-        { error: `WPPConnect: ${err.message ?? res.statusText}` },
+        { error: `Evolution API: ${err.message ?? res.statusText}` },
         { status: 502 }
       );
     }
 
     const data = await res.json();
-    const responseArray = data.response as Array<Record<string, unknown>> | undefined;
-    const messageId = (responseArray?.[0]?.id as string) ?? null;
+    const messageId = (data.key?.id as string) ?? null;
 
     // Find or create whatsapp_contato
     let contato = await queryOne<{ id: string }>(
@@ -116,7 +105,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: true, message_id: messageId });
   } catch {
     return NextResponse.json(
-      { error: "Não foi possível conectar ao WPPConnect" },
+      { error: "Não foi possível conectar ao Evolution API" },
       { status: 502 }
     );
   }

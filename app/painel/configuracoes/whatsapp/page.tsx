@@ -554,7 +554,7 @@ export default function WhatsappConfigPage() {
               {origin}/api/whatsapp/webhook
             </code>
             <p className="text-xs text-zinc-400 mt-1">
-              Configure essa URL no WPPConnect Server para receber mensagens
+              Configure essa URL na Evolution API para receber mensagens
             </p>
           </div>
 
@@ -1008,7 +1008,7 @@ export default function WhatsappConfigPage() {
 
               <div className="bg-white border border-zinc-200 rounded-lg p-4 space-y-4">
                 <h2 className="text-sm font-medium text-zinc-800 flex items-center gap-1.5">
-                  <Key className="h-4 w-4" /> WPPConnect API
+                  <Key className="h-4 w-4" /> Evolution API
                 </h2>
 
                 <div>
@@ -1018,7 +1018,7 @@ export default function WhatsappConfigPage() {
                   <Input
                     id="api-url"
                     type="url"
-                    placeholder="https://wppconnect.seudominio.com.br"
+                    placeholder="https://evolution-api.seudominio.com.br"
                     value={apiConfig.evolution_api_url}
                     onChange={(e) =>
                       setApiConfig((c) => ({ ...c, evolution_api_url: e.target.value }))
@@ -1026,7 +1026,7 @@ export default function WhatsappConfigPage() {
                     className="mt-1"
                   />
                   <p className="text-xs text-zinc-400 mt-1">
-                    URL base do seu servidor WPPConnect (sem barra no final)
+                    URL base do seu servidor Evolution API (sem barra no final)
                   </p>
                 </div>
 
@@ -1054,7 +1054,7 @@ export default function WhatsappConfigPage() {
                     </button>
                   </div>
                   <p className="text-xs text-zinc-400 mt-1">
-                    Token de autenticação do WPPConnect Server
+                    Token de autenticação (apikey) da Evolution API
                   </p>
                 </div>
 

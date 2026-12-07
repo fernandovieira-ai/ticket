@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { query, queryOne } from "@/lib/db";
-import { getEvolutionConfig, generateWPPToken } from "@/lib/whatsapp";
+import { getEvolutionConfig } from "@/lib/whatsapp";
 
 interface EvolutionGroup {
   id: string;           // JID ex: 120363xxxxx@g.us
@@ -13,9 +13,7 @@ interface EvolutionGroup {
 }
 
 // POST /api/whatsapp/grupos/sincronizar
-// Busca grupos via WPPConnect-Server (all-groups) e faz upsert em whatsapp_grupos.
-// Essa conta tem ~465 grupos: a chamada ao WPPConnect pode levar 30s+, por isso
-// o timeout é generoso (60s) em vez do padrão curto usado em outras chamadas.
+// Busca grupos na Evolution API (fetchAllGroups) e faz upsert em lote em whatsapp_grupos.
 // Body: { instancia_id: string }
 export async function POST(req: NextRequest) {
   const session = await getSession();
@@ -42,38 +40,19 @@ export async function POST(req: NextRequest) {
   if (!evo)
     return NextResponse.json({ error: "Evolution API não configurada" }, { status: 422 });
 
-  // Busca grupos no WPPConnect-Server via all-groups (inclui metadata + foto já embutidas).
+  // Busca grupos na Evolution API
   let grupos: EvolutionGroup[] = [];
   try {
-    const token = await generateWPPToken(evo.url, evo.key, instancia.nome_instancia);
-    if (!token) throw new Error("Não foi possível gerar token de autenticação");
-
     const resp = await fetch(
-      `${evo.url}/api/${encodeURIComponent(instancia.nome_instancia)}/all-groups`,
-      { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(60_000) }
+      `${evo.url}/group/fetchAllGroups/${instancia.nome_instancia}?getParticipants=false`,
+      { headers: { apikey: evo.key }, signal: AbortSignal.timeout(60_000) }
     );
-    if (!resp.ok) throw new Error(`WPPConnect retornou ${resp.status}`);
+    if (!resp.ok) throw new Error(`Evolution API retornou ${resp.status}`);
     const data = await resp.json();
-    const chats: Array<Record<string, unknown>> = Array.isArray(data) ? data : (data.response ?? []);
-
-    grupos = chats
-      .filter((c) => c.isGroup)
-      .map((c) => {
-        const idObj = c.id as { _serialized?: string } | string | undefined;
-        const id = typeof idObj === "string" ? idObj : idObj?._serialized ?? "";
-        const metadata = c.groupMetadata as { subject?: string; desc?: string; participants?: unknown[] } | undefined;
-        const contact = c.contact as { profilePicThumbObj?: { eurl?: string } } | undefined;
-        return {
-          id,
-          subject: (c.name as string) || metadata?.subject || "",
-          pictureUrl: contact?.profilePicThumbObj?.eurl,
-          size: metadata?.participants?.length ?? 0,
-          desc: metadata?.desc,
-        };
-      });
+    grupos = Array.isArray(data) ? data : [];
   } catch (err) {
     console.error("[grupos/sincronizar]", err);
-    return NextResponse.json({ error: "Falha ao comunicar com WPPConnect" }, { status: 502 });
+    return NextResponse.json({ error: "Falha ao comunicar com Evolution API" }, { status: 502 });
   }
 
   // Remove caracteres Unicode que não existem em LATIN1 (ex: U+200E, emojis, etc.)
@@ -128,6 +107,32 @@ export async function POST(req: NextRequest) {
     );
     inseridos = rows.filter((r) => r.inserted).length;
     atualizados = rows.length - inseridos;
+  }
+
+  // Busca fotos dos grupos que ainda não têm foto_url (até 50 por vez, best-effort)
+  const semFoto = await query<{ id: string; group_jid: string }>(
+    `SELECT id, group_jid FROM whatsapp_grupos
+     WHERE instancia_id = $1 AND foto_url IS NULL
+     LIMIT 50`,
+    [instancia_id]
+  );
+  for (const g of semFoto) {
+    try {
+      const r = await fetch(
+        `${evo.url}/chat/fetchProfilePictureUrl/${instancia.nome_instancia}?number=${encodeURIComponent(g.group_jid)}`,
+        { headers: { apikey: evo.key }, signal: AbortSignal.timeout(5_000) }
+      );
+      if (r.ok) {
+        const data = await r.json();
+        const fotoUrl: string | null = data?.profilePictureUrl ?? data?.wuid ?? null;
+        if (fotoUrl) {
+          await query(`UPDATE whatsapp_grupos SET foto_url = $1 WHERE id = $2`, [fotoUrl, g.id]);
+          fotosCarregadas++;
+        }
+      }
+    } catch {
+      // ignora falha individual — foto fica null e será tentada novamente no próximo sync
+    }
   }
 
   return NextResponse.json({

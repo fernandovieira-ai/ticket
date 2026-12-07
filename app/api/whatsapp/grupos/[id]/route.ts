@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { query, queryOne } from "@/lib/db";
-import { getEvolutionConfig, generateWPPToken } from "@/lib/whatsapp";
+import { getEvolutionConfig } from "@/lib/whatsapp";
 
 type Params = { params: Promise<{ id: string }> };
 
@@ -90,7 +90,7 @@ export async function DELETE(req: NextRequest, { params }: Params) {
   );
   if (!grupo) return NextResponse.json({ error: "Grupo não encontrado" }, { status: 404 });
 
-  // Sai do grupo no WhatsApp via WPPConnect-Server (melhor esforço).
+  // Sai do grupo no WhatsApp via Evolution API (melhor esforço).
   // Importante: só SAI do grupo (como qualquer membro faria) — nunca tenta apagar
   // o grupo para todo mundo, já que esse botão é "sair", não "destruir o grupo".
   if (sairDoGrupo) {
@@ -101,18 +101,15 @@ export async function DELETE(req: NextRequest, { params }: Params) {
       );
       const evo = await getEvolutionConfig(session.empresaId);
       if (evo && instancia) {
-        const token = await generateWPPToken(evo.url, evo.key, instancia.nome_instancia);
-        if (token) {
-          await fetch(
-            `${evo.url}/api/${encodeURIComponent(instancia.nome_instancia)}/leave-group`,
-            {
-              method: "POST",
-              headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-              body: JSON.stringify({ groupId: grupo.group_jid }),
-              signal: AbortSignal.timeout(20_000),
-            }
-          );
-        }
+        await fetch(
+          `${evo.url}/group/leaveGroup/${encodeURIComponent(instancia.nome_instancia)}`,
+          {
+            method: "DELETE",
+            headers: { apikey: evo.key, "Content-Type": "application/json" },
+            body: JSON.stringify({ groupJid: grupo.group_jid }),
+            signal: AbortSignal.timeout(20_000),
+          }
+        );
       }
     } catch {
       // Não bloqueia a remoção local se a API falhar

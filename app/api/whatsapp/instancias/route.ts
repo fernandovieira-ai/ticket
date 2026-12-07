@@ -48,6 +48,11 @@ export async function POST(req: NextRequest) {
           qrcode: true,
           integration: "WHATSAPP-BAILEYS",
           groupsIgnore: false,
+          // syncFullHistory:true (padrão da Evolution API) faz o Baileys puxar o
+          // histórico completo de mensagens de TODOS os chats/grupos ao conectar —
+          // em contas com centenas de grupos isso trava outras chamadas (ex.
+          // fetchAllGroups) por muito tempo. Desativado desde a criação.
+          syncFullHistory: false,
         }),
       });
     } catch {

@@ -43,9 +43,12 @@ export async function POST(req: NextRequest) {
   // Busca grupos na Evolution API
   let grupos: EvolutionGroup[] = [];
   try {
+    // Contas com muitos grupos (~465 nesta conta) levam na faixa de 2 minutos
+    // para o Baileys retornar fetchAllGroups — timeout generoso para não
+    // abortar uma chamada que só está demorando, não travada.
     const resp = await fetch(
       `${evo.url}/group/fetchAllGroups/${instancia.nome_instancia}?getParticipants=false`,
-      { headers: { apikey: evo.key }, signal: AbortSignal.timeout(60_000) }
+      { headers: { apikey: evo.key }, signal: AbortSignal.timeout(180_000) }
     );
     if (!resp.ok) throw new Error(`Evolution API retornou ${resp.status}`);
     const data = await resp.json();

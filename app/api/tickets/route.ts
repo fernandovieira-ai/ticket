@@ -39,7 +39,8 @@ export async function GET(req: NextRequest) {
     : (searchParams.get("atribuido_a") ?? "");
   const pagina = Math.max(1, Number(searchParams.get("page") ?? 1));
   // Clientes podem receber mais registros (toda sua lista de chamados)
-  const maxSize = session.perfil === "cliente" ? 500 : 50;
+  // Operador/admin: até 100 (acompanha o seletor "itens por página" do painel)
+  const maxSize = session.perfil === "cliente" ? 500 : 100;
   const tamanho = Math.min(
     maxSize,
     Math.max(5, Number(searchParams.get("pageSize") ?? 20)),

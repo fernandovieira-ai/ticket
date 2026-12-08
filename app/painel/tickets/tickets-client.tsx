@@ -626,12 +626,12 @@ export const TicketsClient = React.memo(function TicketsClient({
   const [busca, setBusca] = useState("");
   const [situacaoMeus, setSituacaoMeus] = useState("abertos_todos");
   const [loading, setLoading] = useState(!ticketsIniciais?.data?.length);
-  const [page, setPage] = useState(1); // 🚀 Estado para paginação
-  const [hasMore, setHasMore] = useState(true); // 🚀 Estado para controle de mais páginas
-  const [loadingMore, setLoadingMore] = useState(false); // 🚀 Loading para próximas páginas
+  // 🚀 Itens por página — padrão 50 (bom equilíbrio entre menos requisições
+  // e desempenho); operador pode escolher menos (20) ou mais (100)
+  const [tamanhoPagina, setTamanhoPagina] = useState(50);
+  const [page, setPage] = useState(1); // 🚀 Página atual (paginação numerada)
   const primeiroRender = useRef(true);
   const loadingRef = useRef(false); // Ref para evitar race conditions
-  const sentinelRef = useRef<HTMLDivElement>(null); // 🚀 Ref para elemento sentinel
 
   const [painelAberto, setPainelAberto] = useState(novo);
   const [salvando, setSalvando] = useState(false);
@@ -791,74 +791,52 @@ export const TicketsClient = React.memo(function TicketsClient({
     return () => document.removeEventListener("mousedown", handleClick);
   }, [atendenteAberto, fecharAtendente]);
 
-  // 🚀 Função de carregamento otimizada com paginação
-  const carregar = useCallback(async (pageNum: number = 1, append: boolean = false) => {
+  // 🚀 Monta os parâmetros da busca — função única usada por carregar() e
+  // pelo prefetch antecipado, para que o filtro de status nunca seja perdido
+  // (statusCodigo vem da rota, não da query string do navegador)
+  const buildParams = useCallback((pageNum: number) => {
+    const params = new URLSearchParams({
+      q: busca,
+      page: pageNum.toString(),
+      pageSize: tamanhoPagina.toString(),
+    });
+
+    if (statusCodigo) params.set("status_codigo", statusCodigo);
+    if (meus) {
+      params.set("meus", "1");
+      if (situacaoMeus) {
+        if (situacaoMeus === "abertos_todos") {
+          params.set("status_codigo", "aberto,em_andamento,aguardando_cliente");
+        } else {
+          params.set("status_codigo", situacaoMeus);
+        }
+      }
+    }
+    if (fila) params.set("fila", "1");
+
+    return params;
+  }, [busca, statusCodigo, meus, situacaoMeus, fila, tamanhoPagina]);
+
+  // 🚀 Carrega uma página e substitui a lista — paginação numerada, sem
+  // scroll infinito: cada clique em "1, 2, 3..." busca só aquela página
+  const carregar = useCallback(async (pageNum: number = 1) => {
     if (loadingRef.current) return;
     loadingRef.current = true;
-
-    if (append) {
-      setLoadingMore(true);
-    } else {
-      setLoading(true);
-      setPage(1);
-    }
+    setLoading(true);
 
     let isMounted = true;
 
     try {
-      const params = new URLSearchParams({
-        q: busca,
-        page: pageNum.toString(),
-        pageSize: "30" // 🚀 Otimizado: 30 por página
-      });
-
-      if (statusCodigo) params.set("status_codigo", statusCodigo);
-      if (meus) {
-        params.set("meus", "1");
-        if (situacaoMeus) {
-          if (situacaoMeus === "abertos_todos") {
-            params.set("status_codigo", "aberto,em_andamento,aguardando_cliente");
-          } else {
-            params.set("status_codigo", situacaoMeus);
-          }
-        }
-      }
-      if (fila) params.set("fila", "1");
-
-      // 🚀 Verificar cache de prefetch primeiro
-      const prefetchKey = `prefetch_page_${pageNum}`;
-      const prefetchedData = perfCache.get<any>('ticketDetails', prefetchKey);
-
-      let data;
-      if (prefetchedData && append) {
-        // Usar dados prefetchados se disponíveis
-        data = prefetchedData;
-      } else {
-        // 🚀 Request deduplication - usar fetchWithCache
-        const url = `/api/tickets?${params}`;
-        data = await perfCache.fetchWithCache(url, {
-          headers: { 'Cache-Control': 'max-age=30' }
-        });
-      }
+      // 🚀 Request deduplication - usar fetchWithCache; se algum hover de
+      // página já aqueceu o cache para esta mesma URL, resolve na hora
+      const url = `/api/tickets?${buildParams(pageNum)}`;
+      const data = await perfCache.fetchWithCache<any>(url);
 
       if (!isMounted) return;
 
-      if (append) {
-        // Adicionar à lista existente (scroll infinito)
-        setTickets(prev => {
-          const existingIds = new Set(prev.map(t => t.id));
-          const newTickets = (data.data || []).filter((t: any) => !existingIds.has(t.id));
-          return [...prev, ...newTickets];
-        });
-        setPage(pageNum);
-      } else {
-        // Substituir lista (nova busca/filtro)
-        setTickets(data.data ?? []);
-        setPage(pageNum);
-      }
-
+      setTickets(data.data ?? []);
+      setPage(pageNum);
       setTotal(data.total ?? 0);
-      setHasMore((data.data || []).length === 30 && (pageNum * 30) < (data.total || 0));
 
       if (primeiroCarregamento) {
         setPrimeiroCarregamento(false);
@@ -868,17 +846,41 @@ export const TicketsClient = React.memo(function TicketsClient({
     } finally {
       if (isMounted) {
         setLoading(false);
-        setLoadingMore(false);
       }
       loadingRef.current = false;
     }
-  }, [busca, statusCodigo, meus, fila, situacaoMeus, primeiroCarregamento]);
+  }, [buildParams, primeiroCarregamento]);
 
-  // 🚀 Função para carregar mais (scroll infinito)
-  const loadMore = useCallback(() => {
-    if (!hasMore || loadingMore) return;
-    carregar(page + 1, true);
-  }, [hasMore, loadingMore, page, carregar]);
+  // 🚀 Prefetch leve ao passar o mouse num número de página — aquece o
+  // cache antes do clique, sem disputar banda com a página atual
+  const prefetchPagina = useCallback((pageNum: number) => {
+    const url = `/api/tickets?${buildParams(pageNum)}`;
+    perfCache.fetchWithCache(url).catch(() => {});
+  }, [buildParams]);
+
+  // 🚀 Paginação numerada (1, 2, 3...) — nunca busca tudo de uma vez
+  const totalPages = Math.max(1, Math.ceil(total / tamanhoPagina));
+
+  const irParaPagina = useCallback((p: number) => {
+    if (p < 1 || p > totalPages || p === page || loading) return;
+    carregar(p);
+  }, [totalPages, page, loading, carregar]);
+
+  const paginasExibidas = useMemo(() => {
+    const paginas: (number | "...")[] = [];
+    if (totalPages <= 7) {
+      for (let i = 1; i <= totalPages; i++) paginas.push(i);
+      return paginas;
+    }
+    paginas.push(1);
+    if (page > 3) paginas.push("...");
+    for (let i = Math.max(2, page - 1); i <= Math.min(totalPages - 1, page + 1); i++) {
+      paginas.push(i);
+    }
+    if (page < totalPages - 2) paginas.push("...");
+    paginas.push(totalPages);
+    return paginas;
+  }, [totalPages, page]);
 
   // 🚀 Debounce otimizado com diferentes delays para diferentes ações
   useEffect(() => {
@@ -892,63 +894,7 @@ export const TicketsClient = React.memo(function TicketsClient({
     const delay = busca ? 400 : 150;
     const t = setTimeout(() => carregar(), delay);
     return () => clearTimeout(t);
-  }, [busca, statusCodigo, meus, fila, situacaoMeus]);
-
-  // 🚀 Intersection Observer para scroll infinito + Prefetch antecipado
-  useEffect(() => {
-    const sentinel = sentinelRef.current;
-    if (!sentinel || !hasMore) return;
-
-    // Observer principal para carregar mais
-    const mainObserver = new IntersectionObserver(
-      (entries) => {
-        const [entry] = entries;
-        if (entry.isIntersecting && !loadingMore) {
-          loadMore();
-        }
-      },
-      {
-        root: null,
-        rootMargin: '400px', // Começar a carregar 400px antes
-        threshold: 0.1
-      }
-    );
-
-    // 🚀 Observer de prefetch antecipado (mais cedo)
-    const prefetchObserver = new IntersectionObserver(
-      (entries) => {
-        const [entry] = entries;
-        if (entry.isIntersecting && !loadingMore && hasMore) {
-          // Prefetch da próxima página em background com prioridade baixa
-          const nextPage = page + 1;
-          const params = new URLSearchParams(window.location.search);
-          params.set('page', nextPage.toString());
-          params.set('pageSize', '30');
-
-          perfCache.fetchWithCache(`/api/tickets?${params}`)
-            .then((data: any) => {
-              // Cache os dados para uso posterior quando loadMore() for chamado
-              perfCache.set('ticketDetails', `prefetch_page_${nextPage}`, data);
-            })
-            .catch(() => {}); // Falha silenciosa - não é crítico
-        }
-      },
-      {
-        root: null,
-        rootMargin: '800px', // Prefetch 800px antes (mais agressivo)
-        threshold: 0.1
-      }
-    );
-
-    // Iniciar observação com ambos os observers
-    mainObserver.observe(sentinel);
-    prefetchObserver.observe(sentinel);
-
-    return () => {
-      if (mainObserver) mainObserver.disconnect();
-      if (prefetchObserver) prefetchObserver.disconnect();
-    };
-  }, [hasMore, loadingMore, loadMore, page]);
+  }, [busca, statusCodigo, meus, fila, situacaoMeus, tamanhoPagina]);
 
   // Carregar sessão e opções fixas
   useEffect(() => {
@@ -1317,15 +1263,41 @@ export const TicketsClient = React.memo(function TicketsClient({
               style={{ fontSize: 12.5 }}
             />
           </div>
-          <p
-            style={{
-              fontSize: 11,
-              color: "var(--color-text-muted)",
-              marginTop: 6,
-            }}
+          <div
+            className="flex items-center justify-between"
+            style={{ marginTop: 6 }}
           >
-            {total} ticket(s)
-          </p>
+            <p
+              style={{
+                fontSize: 11,
+                color: "var(--color-text-muted)",
+              }}
+            >
+              {total} ticket(s){totalPages > 1 ? ` · pág. ${page}/${totalPages}` : ""}
+            </p>
+            {/* 🚀 Itens por página — padrão 50; menos reduz uso de memória/
+                rede, mais reduz nº de requisições ao rolar a lista */}
+            <select
+              value={tamanhoPagina}
+              onChange={(e) => setTamanhoPagina(Number(e.target.value))}
+              title="Itens por página"
+              style={{
+                fontSize: 10,
+                padding: "1px 4px",
+                height: 22,
+                borderRadius: 6,
+                border: "1px solid var(--color-border)",
+                backgroundColor: "var(--color-bg-primary)",
+                color: "var(--color-text-muted)",
+                cursor: "pointer",
+                outline: "none",
+              }}
+            >
+              <option value={20}>20/pág.</option>
+              <option value={50}>50/pág.</option>
+              <option value={100}>100/pág.</option>
+            </select>
+          </div>
           {meus && (
             <select
               value={situacaoMeus}
@@ -1536,41 +1508,64 @@ export const TicketsClient = React.memo(function TicketsClient({
             </table>
           )}
 
-          {/* 🚀 Elemento Sentinel para Scroll Infinito */}
-          {hasMore && (
-            <div
-              ref={sentinelRef}
-              style={{
-                height: 1,
-                width: '100%',
-                pointerEvents: 'none'
-              }}
-              aria-hidden="true"
-            />
-          )}
-
-          {/* 🚀 Loading indicator para scroll infinito */}
-          {loadingMore && (
-            <div className="flex items-center justify-center py-4 border-t border-gray-100">
-              <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600" />
-              <span className="ml-3 text-sm text-gray-500">
-                Carregando mais tickets...
-              </span>
-            </div>
-          )}
-
-          {/* 🚀 Botão "Carregar Mais" (fallback se Intersection Observer não funcionar) */}
-          {hasMore && !loadingMore && tickets.length >= 30 && (
-            <div className="flex items-center justify-center py-4 border-t border-gray-100">
-              <button
-                onClick={loadMore}
-                className="px-4 py-2 text-sm text-blue-600 hover:text-blue-800 border border-blue-200 rounded-md hover:bg-blue-50"
-              >
-                Carregar mais tickets
-              </button>
-            </div>
-          )}
         </div>
+
+        {/* 🚀 Paginação numerada — substitui "carregar mais"/scroll infinito;
+            cada página é buscada sob demanda, nunca a lista inteira de uma vez */}
+        {totalPages > 1 && (
+          <div
+            className="flex items-center justify-center gap-1 flex-shrink-0"
+            style={{
+              padding: "10px 16px",
+              borderTop: "0.5px solid var(--color-border)",
+            }}
+          >
+            <button
+              onClick={() => irParaPagina(page - 1)}
+              disabled={page <= 1 || loading}
+              className="px-2 py-1 rounded-md text-xs hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed"
+              style={{ color: "var(--color-text-secondary)" }}
+            >
+              Anterior
+            </button>
+            {paginasExibidas.map((p, i) =>
+              p === "..." ? (
+                <span
+                  key={`dots-${i}`}
+                  className="px-1 text-xs"
+                  style={{ color: "var(--color-text-muted)" }}
+                >
+                  …
+                </span>
+              ) : (
+                <button
+                  key={p}
+                  onClick={() => irParaPagina(p)}
+                  onMouseEnter={() => prefetchPagina(p)}
+                  disabled={loading}
+                  className="flex items-center justify-center rounded-md text-xs disabled:cursor-not-allowed"
+                  style={{
+                    width: 28,
+                    height: 28,
+                    backgroundColor: p === page ? "var(--color-brand)" : "transparent",
+                    color: p === page ? "#fff" : "var(--color-text-secondary)",
+                    fontWeight: p === page ? 600 : 400,
+                  }}
+                >
+                  {p}
+                </button>
+              ),
+            )}
+            <button
+              onClick={() => irParaPagina(page + 1)}
+              disabled={page >= totalPages || loading}
+              className="px-2 py-1 rounded-md text-xs hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed"
+              style={{ color: "var(--color-text-secondary)" }}
+            >
+              Próxima
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ── Painel direito: formulário ── */}

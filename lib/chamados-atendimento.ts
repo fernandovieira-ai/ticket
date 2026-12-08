@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { query } from "@/lib/db";
-import { gerarEmbedding } from "@/lib/ia";
+import { classificarAssuntoWhatsApp } from "@/lib/ia";
 import { KEYWORDS, ASK_ACCESS_RE } from "@/lib/metricas-atendimento";
 
 // ============================================================
@@ -16,7 +16,6 @@ import { KEYWORDS, ASK_ACCESS_RE } from "@/lib/metricas-atendimento";
 // ============================================================
 
 const GAP_MS = 60 * 60 * 1000;
-const SIMILARIDADE_MINIMA = 0.82;
 
 type Query = <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
 
@@ -191,57 +190,30 @@ export async function registrarMensagemEmChamado(
 }
 
 /**
- * Classificação semântica por similaridade (fallback quando a keyword não
- * bateu). Roda FORA da transação do webhook — é fire-and-forget, não deve
- * atrasar a resposta do WhatsApp.
+ * Classificação por IA generativa (fallback quando a keyword não bateu).
+ * Roda FORA da transação do webhook — é fire-and-forget, não deve atrasar
+ * a resposta do WhatsApp. Substituiu a comparação por similaridade de
+ * embedding em 2026-12-08 (não discriminava bem frases curtas em
+ * português — ver memória "project-metricas-atendimento-whatsapp").
  */
-export async function classificarAssuntoSemantico(
+export async function classificarAssuntoPorIA(
   chamadoId: string,
   empresaId: string,
   texto: string,
 ): Promise<void> {
   try {
-    const embedding = await gerarEmbedding(texto, empresaId);
-    if (!embedding) return;
-
-    const exemplos = await query<{ assunto: string; embedding: (number | string)[] }>(
-      `SELECT assunto, embedding
-       FROM whatsapp_assuntos_exemplos
-       WHERE (empresa_id = $1 OR empresa_id IS NULL)
-         AND ativo = TRUE
-         AND embedding IS NOT NULL`,
-      [empresaId],
-    );
-    if (exemplos.length === 0) return;
-
-    let melhor: { assunto: string; score: number } | null = null;
-    for (const ex of exemplos) {
-      const emb = ex.embedding.map(Number);
-      const score = cosseno(embedding, emb);
-      if (!melhor || score > melhor.score) melhor = { assunto: ex.assunto, score };
+    const { assuntos, confianca } = await classificarAssuntoWhatsApp(texto, empresaId);
+    for (const assunto of assuntos) {
+      await query(
+        `INSERT INTO whatsapp_chamados_assuntos (chamado_id, assunto, origem, score)
+         VALUES ($1, $2, 'ia', $3)
+         ON CONFLICT (chamado_id, assunto) DO NOTHING`,
+        [chamadoId, assunto, confianca],
+      );
     }
-    if (!melhor || melhor.score < SIMILARIDADE_MINIMA) return;
-
-    await query(
-      `INSERT INTO whatsapp_chamados_assuntos (chamado_id, assunto, origem, score)
-       VALUES ($1, $2, 'similaridade', $3)
-       ON CONFLICT (chamado_id, assunto) DO NOTHING`,
-      [chamadoId, melhor.assunto, melhor.score],
-    );
   } catch (err) {
-    console.warn("[chamados-atendimento] falha na classificação semântica:", err);
+    console.warn("[chamados-atendimento] falha na classificação por IA:", err);
   }
-}
-
-function cosseno(a: number[], b: number[]): number {
-  let dot = 0, normA = 0, normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom === 0 ? 0 : dot / denom;
 }
 
 /**

@@ -23,6 +23,7 @@ interface Atendente {
 interface Cliente {
   numero: string;
   nome: string | null;
+  grupos: string[];
   chamados: number;
   respMediaMin: number | null;
   respMedianaMin: number | null;
@@ -347,6 +348,7 @@ export default function RelatorioAtendimentoPage() {
                   <thead>
                     <tr className="text-left text-[11px] text-zinc-400 uppercase tracking-wide border-b border-zinc-100">
                       <th className="py-2 pr-3">Telefone</th>
+                      <th className="py-2 pr-3">Grupo</th>
                       <th className="py-2 pr-3">Chamados</th>
                       <th className="py-2 pr-3">Resp. cliente</th>
                     </tr>
@@ -355,6 +357,9 @@ export default function RelatorioAtendimentoPage() {
                     {dados.clientesTop.slice(0, 10).map((c) => (
                       <tr key={c.numero} className="border-b border-zinc-50">
                         <td className="py-2 pr-3 font-medium text-zinc-900">{c.nome ?? c.numero}</td>
+                        <td className="py-2 pr-3 text-zinc-500 text-xs" title={c.grupos.join(", ")}>
+                          {c.grupos.length > 1 ? `${c.grupos[0]} +${c.grupos.length - 1}` : (c.grupos[0] ?? "—")}
+                        </td>
                         <td className="py-2 pr-3 text-zinc-600">{c.chamados}</td>
                         <td className="py-2 pr-3">{pillCliente(c.respMediaMin)}</td>
                       </tr>

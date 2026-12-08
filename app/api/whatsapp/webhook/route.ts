@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { query, queryOne, transaction } from "@/lib/db";
 import { gerarEmbedding } from "@/lib/ia";
 import { getEvolutionConfig, notificarWhatsappRespostaCliente } from "@/lib/whatsapp";
-import { registrarMensagemEmChamado, classificarAssuntoSemantico } from "@/lib/chamados-atendimento";
+import { registrarMensagemEmChamado, classificarAssuntoPorIA } from "@/lib/chamados-atendimento";
 import type { PoolClient } from "pg";
 
 interface NotifRespostaCtx {
@@ -474,8 +474,8 @@ async function processarMensagemGrupo(
   }
   if (resultado?.classificarAssunto) {
     const { chamadoId, empresaId, texto } = resultado.classificarAssunto;
-    classificarAssuntoSemantico(chamadoId, empresaId, texto).catch((err) =>
-      console.error("[chamados-atendimento] Erro na classificação semântica:", err),
+    classificarAssuntoPorIA(chamadoId, empresaId, texto).catch((err) =>
+      console.error("[chamados-atendimento] Erro na classificação por IA:", err),
     );
   }
 }

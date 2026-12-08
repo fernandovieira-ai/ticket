@@ -17,14 +17,23 @@ export const ASK_ACCESS_RE =
   /envia.*acesso|passa.*acesso|manda.*acesso|me passa.*acesso|acesso (do|no|por favor)|passa (o )?team|passa (o )?any|teamviewer|anydesk/i;
 
 export const KEYWORDS: Record<string, RegExp> = {
-  "Nota Fiscal / NF-e": /\bnota(s)? fiscal|nf-?e\b|chave de acesso|rejei[çc][aã]o/i,
-  "Caixa / Fechamento": /fechar? (o )?caixa|fechamento de caixa|integra(r|ção|çao)? (o )?(cx|caixa)/i,
+  // "fisca(l|is)" cobre o plural ("notas fiscais"), que a regex antiga (só "fiscal") perdia.
+  "Nota Fiscal / NF-e": /\bnota(s)? fisca(l|is)|nf-?e\b|chave de acesso|rejei[çc][aã]o/i,
+  // "turno" cobre o vocabulário de posto de combustível ("virar o turno", "fechamento do turno"),
+  // sinônimo de fechamento de caixa que a regex antiga (só "caixa") não reconhecia.
+  "Caixa / Fechamento": /fechar? (o )?(caixa|turno)|fechamento (de|do) (caixa|turno)|vir(a|ar|ou) o (caixa|turno)|integra(r|ção|çao)? (o )?(cx|caixa)/i,
   "Preço / Negociação": /pre[çc]o|negocia[çc][aã]o|tabela de pre/i,
   "Cupom Fiscal": /cupom/i,
-  "TEF / Cartão": /\btef\b|cart[aã]o|maquininha|cielo|rede\b/i,
+  "TEF / Cartão": /\btef\b|cart[aã]o|maquininha|cielo|rede\b|pinpad/i,
   "Sistema travado / erro": /trav(ou|ado)|erro|n[aã]o abre|n[aã]o est[aá] abrindo|caiu/i,
   "Cadastro de item/produto": /cadastr(ar|o) .*(item|produto)|cadastro do item/i,
   "Acesso remoto (TeamViewer/AnyDesk)": /teamviewer|anydesk|acesso\b/i,
+  // Nova: reclamação pura de impressora (porta USB, não imprime cupom/nota/fechamento).
+  "Impressora": /impressor|n[aã]o[\s\S]*imprim|sem imprimir|parou de imprimir/i,
+  // Nova: vocabulário de conciliação de caixa de posto de combustível ("bomba" é sinônimo de "bico").
+  "Conferência de caixa / Combustível": /diferen[çc]a[\s\S]*caixa|encerrante|abastecimento|\bbico\b|\bbomba(s)?\b/i,
+  // Nova: queda de internet/wifi impedindo o sistema de funcionar (recorrente, categoria própria).
+  "Internet / Conexão": /\bwifi\b|internet|conex[aã]o|conect(a|ar|ei|ou)/i,
 };
 
 export interface MsgRow {
@@ -64,6 +73,7 @@ export interface AtendenteMetrica {
 export interface ClienteMetrica {
   numero: string;
   nome: string | null;
+  grupos: string[]; // grupo(s) onde esse número abriu chamado (no consolidado pode ser mais de 1)
   chamados: number;
   respMediaMin: number | null;
   respMedianaMin: number | null;
@@ -168,7 +178,7 @@ export async function calcularRelatorioAtendimento(params: {
   const agentStats = new Map<string, AgentState>();
   const keywordCount: Record<string, number> = {};
   Object.keys(KEYWORDS).forEach((k) => (keywordCount[k] = 0));
-  const clientCounts = new Map<string, { nome: string | null; total: number }>();
+  const clientCounts = new Map<string, { nome: string | null; total: number; grupos: Set<string> }>();
   const clientRespTimes = new Map<string, number[]>();
 
   let totalChamados = 0;
@@ -177,17 +187,29 @@ export async function calcularRelatorioAtendimento(params: {
   const totalDurationsMs: number[] = [];
   const totalRespTimesMs: number[] = [];
 
-  for (const grupo of grupos) {
-    const msgs = await query<MsgRow>(
-      `SELECT grupo_id, remetente_jid, remetente_nome, conteudo, criado_em
-       FROM whatsapp_grupos_mensagens
-       WHERE grupo_id  = $1
-         AND criado_em >= $2
-         AND criado_em <= $3
-       ORDER BY criado_em ASC`,
-      [grupo.id, margemInicio, periodoFim],
-    );
+  // 1 query pra todos os grupos (em vez de 1 por grupo) — com muitos grupos monitorados
+  // (ex.: 197), o round-trip de rede por grupo é o que tornava o relatório lento (~5s).
+  const idsGrupos = grupos.map((g) => g.id);
+  const todasMsgs = idsGrupos.length
+    ? await query<MsgRow>(
+        `SELECT grupo_id, remetente_jid, remetente_nome, conteudo, criado_em
+         FROM whatsapp_grupos_mensagens
+         WHERE grupo_id = ANY($1::uuid[])
+           AND criado_em >= $2
+           AND criado_em <= $3
+         ORDER BY criado_em ASC`,
+        [idsGrupos, margemInicio, periodoFim],
+      )
+    : [];
+  const msgsPorGrupo = new Map<string, MsgRow[]>();
+  for (const m of todasMsgs) {
+    const lista = msgsPorGrupo.get(m.grupo_id) ?? [];
+    lista.push(m);
+    msgsPorGrupo.set(m.grupo_id, lista);
+  }
 
+  for (const grupo of grupos) {
+    const msgs = msgsPorGrupo.get(grupo.id) ?? [];
     const sessions = montarSessoes(msgs);
     const periodSessions = sessions.filter(
       (s) => s.start >= periodoInicio && s.start <= periodoFim,
@@ -201,8 +223,9 @@ export async function calcularRelatorioAtendimento(params: {
       clientesDaSessao.forEach((jid) => {
         const numero = jidKey(jid);
         const msgCliente = s.msgs.find((m) => m.remetente_jid === jid);
-        const atual = clientCounts.get(numero) ?? { nome: msgCliente?.remetente_nome ?? null, total: 0 };
+        const atual = clientCounts.get(numero) ?? { nome: msgCliente?.remetente_nome ?? null, total: 0, grupos: new Set<string>() };
         atual.total += 1;
+        atual.grupos.add(grupo.nome);
         clientCounts.set(numero, atual);
       });
 
@@ -316,7 +339,14 @@ export async function calcularRelatorioAtendimento(params: {
         const medianMs = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
         respMedianaMin = Math.round(medianMs / 60000);
       }
-      return { numero, nome: info.nome, chamados: info.total, respMediaMin, respMedianaMin };
+      return {
+        numero,
+        nome: info.nome,
+        grupos: Array.from(info.grupos),
+        chamados: info.total,
+        respMediaMin,
+        respMedianaMin,
+      };
     });
 
   const assuntos: AssuntoMetrica[] = Object.entries(keywordCount)

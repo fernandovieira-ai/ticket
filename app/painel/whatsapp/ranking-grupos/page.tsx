@@ -42,6 +42,9 @@ const CORES_ASSUNTO: Record<string, string> = Object.fromEntries(
   ASSUNTOS_ORDEM.map((label, i) => [label, CORES_CATEGORICAS[i]]),
 );
 const COR_SEM_CLASSIFICACAO = "#9c9c9c";
+// Assuntos novos além dos 8 hues fixos (ex.: "Impressora", "Conferência de caixa /
+// Combustível") caem no mesmo cinza de "Sem classificação" — nunca gerar uma 9ª cor
+// categórica (regra da paleta); o texto ao lado do chip já diferencia o rótulo.
 
 // ─── Tipos ──────────────────────────────────────────────────────────────────
 

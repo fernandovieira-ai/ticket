@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { query, queryOne } from "@/lib/db";
+import { KEYWORDS } from "@/lib/metricas-atendimento";
 import type { Categoria } from "@/types";
 
 // ============================================================
@@ -835,6 +836,83 @@ export async function gerarEmbedding(texto: string, empresaId?: string): Promise
   } catch {
     return null;
   }
+}
+
+// ============================================================
+// CLASSIFICAÇÃO DE ASSUNTO — CHAMADOS WHATSAPP
+// ============================================================
+
+/**
+ * Classifica o assunto de um chamado de WhatsApp pelas categorias fixas de
+ * `KEYWORDS` (lib/metricas-atendimento.ts), via IA generativa — fallback
+ * para quando nenhuma keyword bate. Decisão de 2026-12-08: substituiu a
+ * comparação por similaridade de embedding (gerarEmbedding), que não
+ * discriminava bem frases curtas em português (calibração com chamados já
+ * classificados por keyword como gabarito mostrou scores de acerto e erro
+ * misturados, sem limite viável) — ver memória
+ * "project-metricas-atendimento-whatsapp".
+ *
+ * Retorna assuntos: [] se a IA estiver desativada, o limite diário tiver
+ * sido atingido, a resposta não vier em JSON válido, ou nenhuma categoria
+ * realmente se aplicar.
+ */
+export async function classificarAssuntoWhatsApp(
+  texto: string,
+  empresaId: string,
+): Promise<{ assuntos: string[]; confianca: number }> {
+  const vazio = { assuntos: [] as string[], confianca: 0 };
+  const config = await getIAConfig(empresaId);
+  if (!config.ativo) return vazio;
+  if (await limiteAtingido(empresaId, config.limite_diario)) return vazio;
+
+  const categorias = Object.keys(KEYWORDS);
+  const promptSistema = `Você classifica mensagens de clientes de suporte técnico de um sistema de PDV/ERP usado em postos de combustível e lojas de conveniência.
+
+Dada a mensagem do cliente num chamado de WhatsApp, escolha quais das categorias abaixo se aplicam (pode ser 0, 1 ou mais):
+${categorias.map((c) => `- ${c}`).join("\n")}
+
+Retorne APENAS um JSON válido no formato:
+{ "assuntos": ["categoria exata da lista", ...], "confianca": 0.0 }
+
+Regras: use o texto EXATO das categorias da lista (nunca invente uma categoria nova); "assuntos" vazio ([]) se nenhuma categoria realmente se aplicar (ex.: mensagem só de saudação/agradecimento, sem um problema descrito); "confianca" é sua confiança geral de 0 a 1 na escolha.`;
+
+  const { text: textoRaw, tokensEntrada, tokensSaida, latenciaMs } = await callIA({
+    config,
+    system: promptSistema,
+    userMessage: texto.slice(0, 3000),
+    maxTokens: 200,
+  });
+  const textoResp = textoRaw.trim() || "{}";
+
+  let assuntos: string[] = [];
+  let confianca = 0.5;
+  try {
+    const match = textoResp.match(/\{[\s\S]*\}/);
+    if (match) {
+      const parsed = JSON.parse(match[0]);
+      if (Array.isArray(parsed.assuntos)) {
+        assuntos = parsed.assuntos.filter(
+          (a: unknown): a is string => typeof a === "string" && categorias.includes(a),
+        );
+      }
+      confianca = Math.min(1, Math.max(0, Number(parsed.confianca ?? 0.5)));
+    }
+  } catch {
+    // Mantém padrão (vazio) em caso de erro de parse
+  }
+
+  await salvarLog({
+    empresaId,
+    tipo: "classificacao_assunto_whatsapp",
+    promptResumido: texto.slice(0, 200),
+    resposta: textoResp,
+    tokensEntrada,
+    tokensSaida,
+    latenciaMs,
+    confianca,
+  });
+
+  return { assuntos, confianca };
 }
 
 // ============================================================

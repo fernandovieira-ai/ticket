@@ -327,6 +327,7 @@ export async function notificarWhatsappNovoTicket(params: {
         `SELECT wc.id, wc.numero, wc.nome
          FROM whatsapp_contatos wc
          WHERE wc.empresa_id = $1
+           AND wc.usuarios_id IS NOT NULL
            AND (
              $2::uuid IS NULL
              OR wc.id_departamentos IS NULL
@@ -337,7 +338,7 @@ export async function notificarWhatsappNovoTicket(params: {
     } else {
       console.warn('[WhatsApp] ⚠️  Buscando todos contatos (sem filtro)');
       contatos = await query<{ id: string; numero: string; nome: string | null }>(
-        `SELECT id, numero, nome FROM whatsapp_contatos WHERE empresa_id = $1`,
+        `SELECT id, numero, nome FROM whatsapp_contatos WHERE empresa_id = $1 AND usuarios_id IS NOT NULL`,
         [params.empresaId]
       );
     }

@@ -128,7 +128,7 @@ export default function WhatsappConfigPage() {
       "Nosso atendimento funciona de segunda a sexta, das 8h às 18h. Retornaremos em breve.",
     msg_ticket_criado: "Ticket *#{{numero}}* criado! Acompanhe pelo portal.",
     msg_ticket_respondido: "Seu ticket *#{{numero}}* recebeu uma resposta.",
-    criar_ticket_auto: true,
+    criar_ticket_auto: false,
     ia_ativa: false,
     ia_modo: "sugestao",
     alerta_grupos_ativo: false,

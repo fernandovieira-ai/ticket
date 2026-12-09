@@ -25,8 +25,16 @@ export async function GET(
 
     const { id } = await params;
 
+    // usuarios_id IS NOT NULL: só os contatos cadastrados explicitamente aqui
+    // (sempre vinculados a um usuário). Exclui os registros "pelados" que
+    // app/api/whatsapp/send e o webhook criam automaticamente em
+    // whatsapp_contatos só pra linkar o histórico de mensagens — esses não
+    // são "suporte da empresa" e não devem aparecer nem receber notificação
+    // de novo chamado (ver lib/whatsapp.ts notificarWhatsappNovoTicket).
     const contatos = await query<WhatsappContato>(
-      `SELECT * FROM whatsapp_contatos WHERE empresa_id = $1 ORDER BY criado_em ASC`,
+      `SELECT * FROM whatsapp_contatos
+       WHERE empresa_id = $1 AND usuarios_id IS NOT NULL
+       ORDER BY criado_em ASC`,
       [id],
     );
 
@@ -68,25 +76,33 @@ export async function POST(
 
     const { numero, nome, id_departamentos, usuarios_id } = parsed.data;
 
+    // ON CONFLICT ... WHERE usuarios_id IS NULL: se o número já tiver uma
+    // linha "pelada" em whatsapp_contatos (criada sem querer por
+    // app/api/whatsapp/send ou pelo webhook, só pra linkar histórico de
+    // mensagem — ver GET acima), esse INSERT "assume" ela como contato de
+    // suporte de verdade em vez de travar com duplicidade. Só bloqueia (23505)
+    // quando o número JÁ é um contato de suporte cadastrado por aqui.
     const contato = await queryOne<WhatsappContato>(
       `INSERT INTO whatsapp_contatos (empresa_id, numero, nome, id_departamentos, usuarios_id)
        VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (empresa_id, numero) DO UPDATE SET
+         nome              = EXCLUDED.nome,
+         id_departamentos  = EXCLUDED.id_departamentos,
+         usuarios_id       = EXCLUDED.usuarios_id
+       WHERE whatsapp_contatos.usuarios_id IS NULL
        RETURNING *`,
       [id, numero, nome ?? null, id_departamentos ?? null, usuarios_id ?? null],
     );
 
-    return NextResponse.json(contato, { status: 201 });
-  } catch (err: unknown) {
-    if (
-      err instanceof Error &&
-      "code" in err &&
-      (err as { code: string }).code === "23505"
-    ) {
+    if (!contato) {
       return NextResponse.json(
         { error: "Número já cadastrado para esta empresa" },
         { status: 409 },
       );
     }
+
+    return NextResponse.json(contato, { status: 201 });
+  } catch (err: unknown) {
     console.error("[POST /api/empresas/[id]/whatsapp-contatos]", err);
     const msg = err instanceof Error ? err.message : "Erro interno";
     return NextResponse.json({ error: msg }, { status: 500 });

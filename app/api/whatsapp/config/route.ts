@@ -83,7 +83,7 @@ export async function PUT(req: NextRequest) {
       ia_modo ?? "sugestao",
       ia_confianca_min ?? 0.75,
       ia_prompt_sistema ?? null,
-      criar_ticket_auto ?? true,
+      criar_ticket_auto ?? false,
       categoria_padrao_id ?? null,
       alerta_grupos_ativo ?? false,
       alerta_grupos_min ?? 30,

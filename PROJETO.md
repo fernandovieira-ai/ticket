@@ -222,8 +222,9 @@ CREATE TABLE whatsapp_config (
   ia_ativa              BOOLEAN NOT NULL DEFAULT FALSE,
   ia_modo               VARCHAR(20) DEFAULT 'sugestao', -- 'sugestao' | 'autonomo'
   ia_prompt_sistema     TEXT,
-  -- Ticket automático
-  criar_ticket_auto     BOOLEAN NOT NULL DEFAULT TRUE,
+  -- Ticket automático (DEFAULT mudou pra FALSE na migration v1.17 —
+  -- ticket só é criado pela aplicação/portal, nunca sozinho pelo WhatsApp)
+  criar_ticket_auto     BOOLEAN NOT NULL DEFAULT FALSE,
   categoria_padrao_id   UUID REFERENCES categorias(id),
   UNIQUE(empresa_id)
 );

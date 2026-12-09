@@ -4,6 +4,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import { varrerClientes } from '@/agents/orchestrator/varrer';
+import { rodarManutencaoWhatsapp } from '@/lib/cron-whatsapp-manutencao';
 
 export const dynamic = 'force-dynamic';
 
@@ -43,11 +44,17 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // Única rota com agendamento real no Railway — aproveita o gancho pra
+  // também rodar a manutenção dos chamados WhatsApp (fechar inativos,
+  // monitorar SLA de grupo, alertar atraso), que não tem cron próprio.
+  const manutencaoWhatsapp = await rodarManutencaoWhatsapp();
+
   return NextResponse.json({
     ok:               true,
     empresas:         empresas.length,
     total_analisados: resultados.reduce((s, r) => s + r.total_analisados, 0),
     duracao_ms:       Date.now() - inicio,
     resultados,
+    manutencao_whatsapp: manutencaoWhatsapp,
   });
 }

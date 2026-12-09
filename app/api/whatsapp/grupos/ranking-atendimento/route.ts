@@ -49,6 +49,10 @@ export async function GET(req: NextRequest) {
        WHERE g.empresa_id = $1
          AND c.iniciado_em >= $2
          AND c.iniciado_em <= $3
+         -- Exclui conversa sem nenhuma participacao do suporte E sem o cliente
+         -- mencionar um operador (nao enderecada a DigitalRF: ex. TI do
+         -- proprio cliente ajudando um colega no mesmo grupo monitorado).
+         AND (c.resolvido OR c.cliente_mencionou_suporte)
        GROUP BY g.id, g.nome
        ORDER BY total_chamados DESC
        LIMIT 30`,
@@ -62,6 +66,7 @@ export async function GET(req: NextRequest) {
        WHERE g.empresa_id = $1
          AND c.iniciado_em >= $2
          AND c.iniciado_em <= $3
+         AND (c.resolvido OR c.cliente_mencionou_suporte)
        GROUP BY c.grupo_id, a.assunto`,
       [session.empresaId, desde, ate],
     ),

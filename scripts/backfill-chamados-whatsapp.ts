@@ -17,9 +17,21 @@ import {
   KEYWORDS,
   jidKey,
   buscarOperadoresPorJid,
-  montarSessoes,
+  montarSessoesPorCliente,
   type MsgRow,
 } from "@/lib/metricas-atendimento";
+
+const MENCAO_RE = /@(\d{8,15})/g;
+
+function mencionaOperador(msgs: MsgRow[], isSuporte: (jid: string) => boolean, operadores: Map<string, unknown>): boolean {
+  for (const m of msgs) {
+    if (isSuporte(m.remetente_jid)) continue;
+    for (const match of (m.conteudo ?? "").matchAll(MENCAO_RE)) {
+      if (operadores.has(match[1])) return true;
+    }
+  }
+  return false;
+}
 
 async function main() {
   const empresaArgIdx = process.argv.indexOf("--empresa");
@@ -53,17 +65,30 @@ async function main() {
     );
     if (msgs.length === 0) continue;
 
-    const sessions = montarSessoes(msgs);
+    const sessions = montarSessoesPorCliente(msgs, isSuporte);
 
     // Idempotência: remove o que já existia desse grupo antes de reinserir
     await query(`DELETE FROM whatsapp_grupos_chamados WHERE grupo_id = $1`, [grupo.id]);
 
     let criados = 0;
+    let ruido = 0;
     for (const s of sessions) {
       const firstClientMsg = s.msgs.find((m) => !isSuporte(m.remetente_jid));
       const firstSupportMsg = s.msgs.find(
         (m) => isSuporte(m.remetente_jid) && (!firstClientMsg || m.criado_em >= firstClientMsg.criado_em),
       );
+      const hasSupport = s.msgs.some((m) => isSuporte(m.remetente_jid));
+      const mencionouSuporte = mencionaOperador(s.msgs, isSuporte, operadores);
+
+      // Conversa sem nenhuma participação do suporte E sem o cliente mencionar
+      // um operador — não endereçada à DigitalRF (ex.: TI do próprio cliente
+      // ajudando um colega no mesmo grupo monitorado). Não vira chamado
+      // persistido, igual ao motor de relatório on-demand.
+      if (!hasSupport && !mencionouSuporte) {
+        ruido++;
+        continue;
+      }
+
       const operadorAssumiu = firstSupportMsg ? operadores.get(jidKey(firstSupportMsg.remetente_jid)) : null;
 
       let primeiraRespostaSeg: number | null = null;
@@ -102,8 +127,9 @@ async function main() {
             operador_assumiu_id, iniciado_em, ultima_msg_em, finalizado_em,
             primeira_resposta_seg, duracao_seg, resolvido,
             acesso_remoto_solicitado, acesso_remoto_entregue_em,
+            cliente_mencionou_suporte,
             status, total_msgs_cliente, total_msgs_operador)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'encerrado',$15,$16)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'encerrado',$16,$17)
          RETURNING id`,
         [
           grupo.empresa_id,
@@ -120,6 +146,7 @@ async function main() {
           !!operadorAssumiu, // resolvido = todo chamado assumido (regra validada)
           acessoSolicitado,
           acessoEntregueEm,
+          mencionouSuporte,
           s.msgs.filter((m) => !isSuporte(m.remetente_jid)).length,
           s.msgs.filter((m) => isSuporte(m.remetente_jid)).length,
         ],
@@ -142,7 +169,7 @@ async function main() {
       }
     }
 
-    console.log(`  ${grupo.nome}: ${criados} chamado(s) (${msgs.length} mensagens, gap=${GAP_MS / 60000}min).`);
+    console.log(`  ${grupo.nome}: ${criados} chamado(s), ${ruido} ignorado(s) como ruído (${msgs.length} mensagens, gap=${GAP_MS / 60000}min).`);
   }
 
   console.log("Backfill concluído.");

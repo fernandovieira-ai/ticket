@@ -717,9 +717,22 @@ async function _processarMensagemGrupoTx(
     [instancia.empresa_id, remetenteJid],
   );
 
-  // Mantém o chamado (sessão de 60min) em andamento do grupo — mesma
-  // transação, ver lib/chamados-atendimento.ts. Roda pra toda mensagem
-  // (texto ou mídia), igual ao protótipo original contava qualquer linha.
+  // jidKey (sem domínio) de todos os operadores da empresa — pra detectar
+  // quando o CLIENTE menciona ("@numero") um deles explicitamente, sinal de
+  // pedido endereçado ao suporte mesmo sem resposta ainda (ver
+  // lib/chamados-atendimento.ts). Mesmo filtro usado acima pra "operador".
+  const operadoresRows = await q<{ jid_key: string }>(
+    `SELECT SPLIT_PART(whatsapp_jid, '@', 1) AS jid_key
+     FROM usuarios
+     WHERE empresa_id = $1 AND perfil != 'cliente' AND ativo = true AND whatsapp_jid IS NOT NULL`,
+    [instancia.empresa_id],
+  );
+  const operadoresJids = new Set(operadoresRows.map((r) => r.jid_key));
+
+  // Mantém o chamado (sessão de 60min por CLIENTE, não pelo grupo inteiro —
+  // ver migração v1.18) em andamento — mesma transação, ver
+  // lib/chamados-atendimento.ts. Roda pra toda mensagem (texto ou mídia),
+  // igual ao protótipo original contava qualquer linha.
   const { chamadoId, assuntosParaClassificarSemantica } = await registrarMensagemEmChamado({
     client,
     empresaId: instancia.empresa_id,
@@ -730,8 +743,9 @@ async function _processarMensagemGrupoTx(
     criadoEm: agora,
     isOperador: !!operador,
     operadorId: operador?.id ?? null,
+    operadoresJids,
   });
-  const classificarAssunto = assuntosParaClassificarSemantica
+  const classificarAssunto = assuntosParaClassificarSemantica && chamadoId
     ? { chamadoId, empresaId: instancia.empresa_id, texto: assuntosParaClassificarSemantica }
     : null;
 

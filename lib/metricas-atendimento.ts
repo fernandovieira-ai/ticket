@@ -25,13 +25,21 @@ export const KEYWORDS: Record<string, RegExp> = {
   "Preço / Negociação": /pre[çc]o|negocia[çc][aã]o|tabela de pre/i,
   "Cupom Fiscal": /cupom/i,
   "TEF / Cartão": /\btef\b|cart[aã]o|maquininha|cielo|rede\b|pinpad/i,
-  "Sistema travado / erro": /trav(ou|ado)|erro|n[aã]o abre|n[aã]o est[aá] abrindo|caiu/i,
+  // "n[aã]o (consigo|estou conseguindo) abrir" cobre fraseado comum que a regex
+  // antiga (só "não abre"/"não está abrindo") perdia (ex.: "não estou conseguindo abrir o emsys").
+  "Sistema travado / erro": /trav(ou|ado)|erro|n[aã]o abre|n[aã]o est[aá] abrindo|n[aã]o (consigo|estou conseguindo) abrir|caiu/i,
   "Cadastro de item/produto": /cadastr(ar|o) .*(item|produto)|cadastro do item/i,
   "Acesso remoto (TeamViewer/AnyDesk)": /teamviewer|anydesk|acesso\b/i,
   // Nova: reclamação pura de impressora (porta USB, não imprime cupom/nota/fechamento).
   "Impressora": /impressor|n[aã]o[\s\S]*imprim|sem imprimir|parou de imprimir/i,
   // Nova: vocabulário de conciliação de caixa de posto de combustível ("bomba" é sinônimo de "bico").
+  // LMC (Livro de Movimentação de Combustível, documento fiscal obrigatório da ANP) é
+  // categoria própria (abaixo) — não é fechamento/conferência de caixa, embora os dois
+  // envolvam combustível.
   "Conferência de caixa / Combustível": /diferen[çc]a[\s\S]*caixa|encerrante|abastecimento|\bbico\b|\bbomba(s)?\b/i,
+  // Nova: LMC é o Livro de Movimentação de Combustível (ANP) — lançamento/fechamento
+  // distinto da conferência de caixa, categoria separada por pedido do usuário.
+  "LMC (Livro de Movimentação de Combustível)": /\blmc\b|livro de movimenta[çc][aã]o( de combust[íi]vel)?/i,
   // Nova: queda de internet/wifi impedindo o sistema de funcionar (recorrente, categoria própria).
   "Internet / Conexão": /\bwifi\b|internet|conex[aã]o|conect(a|ar|ei|ou)/i,
 };
@@ -90,6 +98,7 @@ export interface RelatorioAtendimento {
   totalChamados: number;
   totalResolvidos: number;
   semSuporte: number;
+  ruidoNaoAtendimento: number;
   truncadosPorAcesso: number;
   pctResolvidos: number;
   primeiraRespMediaMin: number;
@@ -154,6 +163,142 @@ export function montarSessoes(msgs: MsgRow[]): Session[] {
   return sessions;
 }
 
+// Extrai números de telefone marcados com "@" no texto (menção nativa do WhatsApp
+// grava o número cru no texto, ex.: "bom dia @5511999998888"). Usado como sinal
+// forte de "esta mensagem do suporte é endereçada a este cliente específico".
+const MENCAO_RE = /@(\d{8,15})/g;
+
+interface ThreadCliente {
+  start: Date;
+  end: Date;
+  msgs: MsgRow[];
+  // Timestamp da mensagem de cliente mais antiga ainda sem resposta do suporte
+  // nesta thread; null quando o suporte já respondeu a última pendência.
+  aguardandoDesde: Date | null;
+}
+
+/**
+ * Decide a qual cliente (dentre os que têm thread em aberto) uma mensagem de
+ * suporte pertence, nesta ordem de prioridade:
+ *   1. Menção explícita ("@numero") a um cliente com thread aberta.
+ *   2. Cliente que está esperando resposta há mais tempo (fila FIFO).
+ *   3. Se ninguém está esperando (grupo só com conversa já respondida rolando),
+ *      o cliente mais recentemente ativo.
+ * Retorna null se não há nenhuma thread aberta — nesse caso a mensagem do
+ * suporte é proativa (aviso, agendamento de reunião etc.), não atendimento a
+ * um pedido de cliente, e portanto não entra em nenhum chamado.
+ */
+function escolherClienteAlvo(abertos: Map<string, ThreadCliente>, texto: string): string | null {
+  for (const [, numero] of Array.from((texto ?? "").matchAll(MENCAO_RE)).entries()) {
+    if (abertos.has(numero[1])) return numero[1];
+  }
+
+  let aguardando: [string, ThreadCliente] | null = null;
+  for (const entry of abertos) {
+    const t = entry[1];
+    if (!t.aguardandoDesde) continue;
+    if (!aguardando || t.aguardandoDesde.getTime() < aguardando[1].aguardandoDesde!.getTime()) {
+      aguardando = entry;
+    }
+  }
+  if (aguardando) return aguardando[0];
+
+  let maisRecente: [string, ThreadCliente] | null = null;
+  for (const entry of abertos) {
+    if (!maisRecente || entry[1].end.getTime() > maisRecente[1].end.getTime()) maisRecente = entry;
+  }
+  return maisRecente ? maisRecente[0] : null;
+}
+
+/**
+ * True se algum cliente, dentro da sessão, mencionou ("@numero") um operador
+ * conhecido da empresa — sinal de que o pedido era endereçado ao suporte,
+ * mesmo que ninguém da equipe tenha respondido dentro do período analisado.
+ */
+function mencionaOperador(
+  msgs: MsgRow[],
+  isSuporte: (jid: string) => boolean,
+  operadores: Map<string, { id: string; nome: string }>,
+): boolean {
+  for (const m of msgs) {
+    if (isSuporte(m.remetente_jid)) continue;
+    for (const match of (m.conteudo ?? "").matchAll(MENCAO_RE)) {
+      if (operadores.has(match[1])) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Monta os chamados (sessões) de um grupo por CLIENTE, não pelo grupo inteiro.
+ *
+ * Substitui `montarSessoes` dentro de `calcularRelatorioAtendimento` — a versão
+ * antiga agrupava TODAS as mensagens do grupo por janela de 60min, então num
+ * grupo com vários clientes ativos (ex.: grupo interno ADM/financeiro, ou
+ * qualquer grupo com mais de um contato de cliente) pedidos de pessoas
+ * diferentes feitos perto um do outro no tempo viravam "1 chamado só",
+ * creditado inteiro a quem respondeu primeiro — quem resolvia o pedido da
+ * 2ª ou 3ª pessoa dentro da mesma janela ficava sem crédito nenhum. Medido
+ * em produção (90 dias, todos os grupos monitorados): 33% das sessões
+ * tinham 2+ clientes distintos misturados.
+ *
+ * Aqui cada cliente tem sua própria linha do tempo (thread), com gap de
+ * 60min contado na própria thread. Mensagem de suporte só entra numa
+ * chamado se houver pelo menos uma thread de cliente aberta no momento
+ * (ver escolherClienteAlvo) — isso também filtra sozinho mensagens do
+ * suporte sem pedido de cliente associado (aviso de reunião, lembrete etc.),
+ * que antes viravam "chamados" com resolução/resposta instantânea artificiais.
+ */
+export function montarSessoesPorCliente(
+  msgs: MsgRow[],
+  isSuporte: (jid: string) => boolean,
+): Session[] {
+  const abertos = new Map<string, ThreadCliente>(); // jidKey do cliente -> thread
+  const finalizadas: Session[] = [];
+
+  function expirarAntigas(agora: Date) {
+    for (const [jid, t] of abertos) {
+      if (agora.getTime() - t.end.getTime() > GAP_MS) {
+        finalizadas.push({ start: t.start, end: t.end, msgs: t.msgs });
+        abertos.delete(jid);
+      }
+    }
+  }
+
+  for (const m of msgs) {
+    expirarAntigas(m.criado_em);
+
+    if (!isSuporte(m.remetente_jid)) {
+      const jid = jidKey(m.remetente_jid);
+      let t = abertos.get(jid);
+      if (!t) {
+        t = { start: m.criado_em, end: m.criado_em, msgs: [], aguardandoDesde: null };
+        abertos.set(jid, t);
+      }
+      t.msgs.push(m);
+      t.end = m.criado_em;
+      if (t.aguardandoDesde === null) t.aguardandoDesde = m.criado_em;
+      continue;
+    }
+
+    if (abertos.size === 0) continue; // suporte proativo, sem cliente esperando
+
+    const alvo = escolherClienteAlvo(abertos, m.conteudo ?? "");
+    if (!alvo) continue;
+    const t = abertos.get(alvo)!;
+    t.msgs.push(m);
+    t.end = m.criado_em;
+    t.aguardandoDesde = null;
+  }
+
+  for (const t of abertos.values()) {
+    finalizadas.push({ start: t.start, end: t.end, msgs: t.msgs });
+  }
+
+  finalizadas.sort((a, b) => a.start.getTime() - b.start.getTime());
+  return finalizadas;
+}
+
 /**
  * Calcula o relatório de atendimento para um conjunto de grupos (um grupo só,
  * ou vários somados num resumo consolidado — mesmo atendente/mesmo cliente em
@@ -183,6 +328,7 @@ export async function calcularRelatorioAtendimento(params: {
 
   let totalChamados = 0;
   let semSuporte = 0;
+  let ruidoNaoAtendimento = 0;
   let truncadosPorAcesso = 0;
   const totalDurationsMs: number[] = [];
   const totalRespTimesMs: number[] = [];
@@ -210,13 +356,27 @@ export async function calcularRelatorioAtendimento(params: {
 
   for (const grupo of grupos) {
     const msgs = msgsPorGrupo.get(grupo.id) ?? [];
-    const sessions = montarSessoes(msgs);
+    const sessions = montarSessoesPorCliente(msgs, isSuporte);
     const periodSessions = sessions.filter(
       (s) => s.start >= periodoInicio && s.start <= periodoFim,
     );
-    totalChamados += periodSessions.length;
 
     for (const s of periodSessions) {
+      const hasSupport = s.msgs.some((m) => isSuporte(m.remetente_jid));
+
+      // Filtra ruído: conversa que nunca teve participação do suporte E o
+      // cliente nunca mencionou ("@numero") um operador da empresa — ou seja,
+      // nenhum sinal de que era endereçada à DigitalRF (ex.: o próprio TI do
+      // cliente ajudando um colega, dentro do mesmo grupo monitorado). Medido
+      // em produção: sem esse filtro, esse ruído inflava o "sem resposta" de
+      // forma enganosa (eram conversas que a DigitalRF nunca ia responder
+      // mesmo, por não serem endereçadas a ela).
+      if (!hasSupport && !mencionaOperador(s.msgs, isSuporte, operadores)) {
+        ruidoNaoAtendimento++;
+        continue;
+      }
+      totalChamados++;
+
       const clientesDaSessao = new Set(
         s.msgs.filter((m) => !isSuporte(m.remetente_jid)).map((m) => m.remetente_jid),
       );
@@ -246,7 +406,6 @@ export async function calcularRelatorioAtendimento(params: {
       const firstSupportMsg = s.msgs.find(
         (m) => isSuporte(m.remetente_jid) && (!firstClientMsg || m.criado_em >= firstClientMsg.criado_em),
       );
-      const hasSupport = s.msgs.some((m) => isSuporte(m.remetente_jid));
       if (!hasSupport) semSuporte++;
 
       // Duração: até o cliente enviar o acesso remoto, se o suporte pediu
@@ -363,6 +522,7 @@ export async function calcularRelatorioAtendimento(params: {
     totalChamados,
     totalResolvidos,
     semSuporte,
+    ruidoNaoAtendimento,
     truncadosPorAcesso,
     pctResolvidos: totalChamados ? Math.round((totalResolvidos / totalChamados) * 100) : 0,
     primeiraRespMediaMin: Math.round(avg(totalRespTimesMs) / 60000),

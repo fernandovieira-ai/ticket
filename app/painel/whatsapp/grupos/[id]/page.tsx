@@ -32,6 +32,9 @@ import {
   Frown,
   Activity,
   Timer,
+  Headset,
+  CheckCircle2,
+  Clock,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
@@ -61,6 +64,40 @@ interface Stats {
     score_sentimento: number;
     total_mensagens: number;
   }[];
+}
+
+// Controle de chamados (mesma regra de /painel/whatsapp/atendimento, filtrado por este grupo)
+interface AtendenteChamados {
+  usuario_id: string;
+  nome: string;
+  assumiu: number;
+  resolveu: number;
+  pctResolveu: number;
+  mensagens: number;
+  primeiraRespMedia: number;
+  duracaoMedia: number;
+}
+
+interface ClienteChamados {
+  numero: string;
+  nome: string | null;
+  chamados: number;
+  respMediaMin: number | null;
+}
+
+interface AssuntoChamados { label: string; c: number }
+
+interface RelatorioChamados {
+  totalChamados: number;
+  totalResolvidos: number;
+  semSuporte: number;
+  ruidoNaoAtendimento: number;
+  pctResolvidos: number;
+  primeiraRespMediaMin: number;
+  duracaoMediaMin: number;
+  atendentes: AtendenteChamados[];
+  clientesTop: ClienteChamados[];
+  assuntos: AssuntoChamados[];
 }
 
 // ───────────────────────── CORES ─────────────────────────
@@ -100,6 +137,20 @@ function toISOLocal(d: Date) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function pillClasse(valor: number, limites: { bom: number; ruim: number }, invertido = false) {
+  const ok = invertido ? valor <= limites.bom : valor >= limites.bom;
+  const mau = invertido ? valor > limites.ruim : valor < limites.ruim;
+  if (ok) return "bg-emerald-50 text-emerald-700";
+  if (mau) return "bg-red-50 text-red-700";
+  return "bg-amber-50 text-amber-700";
+}
+
+function pillCliente(min: number | null) {
+  if (min === null) return <span className="px-3 py-0.5 rounded-full text-xs font-semibold bg-zinc-100 text-zinc-500">N/A</span>;
+  const cls = min > 8 ? "bg-red-50 text-red-700" : min > 3 ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700";
+  return <span className={`px-3 py-0.5 rounded-full text-xs font-semibold ${cls}`}>{min} min</span>;
+}
+
 // ───────────────────────── COMPONENTE ─────────────────────────
 export default function GrupoDetalhe({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
@@ -112,6 +163,9 @@ export default function GrupoDetalhe({ params }: { params: Promise<{ id: string 
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading]     = useState(true);
   const [analisando, setAnalisando] = useState(false);
+
+  const [chamados, setChamados] = useState<RelatorioChamados | null>(null);
+  const [loadingChamados, setLoadingChamados] = useState(true);
 
   const carregarStats = useCallback(async () => {
     setLoading(true);
@@ -128,9 +182,30 @@ export default function GrupoDetalhe({ params }: { params: Promise<{ id: string 
     }
   }, [id, desde, ate]);
 
+  // Controle de chamados: mesma regra/endpoint de /painel/whatsapp/atendimento,
+  // só que filtrado neste grupo (grupo_id), pra analisar grupo a grupo.
+  const carregarChamados = useCallback(async () => {
+    setLoadingChamados(true);
+    try {
+      const res = await fetch(
+        `/api/relatorios/atendimento?grupo_id=${id}&desde=${desde}T00:00:00&ate=${ate}T23:59:59`
+      );
+      if (!res.ok) throw new Error("Falha ao carregar chamados");
+      setChamados(await res.json());
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Erro ao carregar chamados");
+    } finally {
+      setLoadingChamados(false);
+    }
+  }, [id, desde, ate]);
+
   useEffect(() => {
     carregarStats();
   }, [carregarStats]);
+
+  useEffect(() => {
+    carregarChamados();
+  }, [carregarChamados]);
 
   async function rodarAnalise() {
     setAnalisando(true);
@@ -204,11 +279,11 @@ export default function GrupoDetalhe({ params }: { params: Promise<{ id: string 
           <Button
             variant="outline"
             size="sm"
-            onClick={carregarStats}
-            disabled={loading}
+            onClick={() => { carregarStats(); carregarChamados(); }}
+            disabled={loading || loadingChamados}
             className="gap-1.5"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading || loadingChamados ? "animate-spin" : ""}`} />
           </Button>
 
           <Link href={`/painel/whatsapp/grupos/${id}/atendimento`}>
@@ -368,6 +443,155 @@ export default function GrupoDetalhe({ params }: { params: Promise<{ id: string 
             </ChartCard>
           </div>
 
+          {/* Controle de chamados (suporte) — mesma regra de /painel/whatsapp/atendimento, só este grupo */}
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 space-y-5">
+            <h2 className="text-sm font-semibold text-zinc-700 flex items-center gap-1.5">
+              <Headset className="h-4 w-4 text-indigo-600" />
+              Controle de chamados (suporte)
+            </h2>
+
+            {loadingChamados && !chamados ? (
+              <div className="flex justify-center py-8">
+                <Loader2 className="h-6 w-6 animate-spin text-zinc-300" />
+              </div>
+            ) : !chamados ? (
+              <p className="text-sm text-zinc-400 py-4 text-center">Sem dados de chamados no período.</p>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                  <KpiCard
+                    icon={<MessageSquare className="h-4 w-4 text-indigo-600" />}
+                    label="Chamados"
+                    value={String(chamados.totalChamados)}
+                    sub={`${chamados.clientesTop.length} números distintos`}
+                  />
+                  <KpiCard
+                    icon={<CheckCircle2 className="h-4 w-4 text-green-600" />}
+                    label="Resolvidos"
+                    value={String(chamados.totalResolvidos)}
+                    sub={`${chamados.pctResolvidos}% do total`}
+                  />
+                  <KpiCard
+                    icon={<Clock className="h-4 w-4 text-blue-600" />}
+                    label="1ª resposta"
+                    value={`${chamados.primeiraRespMediaMin} min`}
+                    sub="tempo médio até o suporte responder"
+                  />
+                  <KpiCard
+                    icon={<Timer className="h-4 w-4 text-purple-600" />}
+                    label="Duração média"
+                    value={`${chamados.duracaoMediaMin} min`}
+                    sub="até acesso remoto, quando houver"
+                  />
+                </div>
+
+                {/* Chamados por atendente */}
+                <div>
+                  <p className="text-sm font-semibold text-zinc-700 mb-3">Chamados por atendente</p>
+                  {chamados.atendentes.length === 0 ? (
+                    <p className="text-sm text-zinc-400 py-6 text-center">Nenhum atendimento de suporte identificado no período.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="text-left text-[11px] text-zinc-400 uppercase tracking-wide border-b border-zinc-100">
+                            <th className="py-2 pr-3">Atendente</th>
+                            <th className="py-2 pr-3">Assumiu</th>
+                            <th className="py-2 pr-3">Resolveu</th>
+                            <th className="py-2 pr-3">1ª Resp.</th>
+                            <th className="py-2 pr-3">% Resolvido</th>
+                            <th className="py-2 pr-3">Duração média</th>
+                            <th className="py-2 pr-3">Mensagens</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {chamados.atendentes.map((a) => (
+                            <tr key={a.usuario_id} className="border-b border-zinc-50">
+                              <td className="py-2.5 pr-3 font-semibold text-zinc-900">{a.nome}</td>
+                              <td className="py-2.5 pr-3 text-zinc-600">{a.assumiu}</td>
+                              <td className="py-2.5 pr-3 text-zinc-600">{a.resolveu}</td>
+                              <td className="py-2.5 pr-3">
+                                <span className={`px-3 py-0.5 rounded-full text-xs font-semibold ${pillClasse(a.primeiraRespMedia, { bom: 5, ruim: 10 }, true)}`}>
+                                  {a.primeiraRespMedia} min
+                                </span>
+                              </td>
+                              <td className="py-2.5 pr-3">
+                                <span className={`px-3 py-0.5 rounded-full text-xs font-semibold ${pillClasse(a.pctResolveu, { bom: 60, ruim: 30 })}`}>
+                                  {a.pctResolveu}%
+                                </span>
+                              </td>
+                              <td className="py-2.5 pr-3 text-zinc-600">{a.duracaoMedia} min</td>
+                              <td className="py-2.5 pr-3 text-zinc-600">{a.mensagens}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Quem mais pediu atendimento + Assuntos mais frequentes */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                  <div>
+                    <p className="text-sm font-semibold text-zinc-700 mb-3">Quem mais pediu atendimento</p>
+                    {chamados.clientesTop.length === 0 ? (
+                      <p className="text-sm text-zinc-400 py-6 text-center">Sem dados</p>
+                    ) : (
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr className="text-left text-[11px] text-zinc-400 uppercase tracking-wide border-b border-zinc-100">
+                            <th className="py-2 pr-3">Telefone</th>
+                            <th className="py-2 pr-3">Chamados</th>
+                            <th className="py-2 pr-3">Resp. cliente</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {chamados.clientesTop.slice(0, 10).map((c) => (
+                            <tr key={c.numero} className="border-b border-zinc-50">
+                              <td className="py-2 pr-3 font-medium text-zinc-900">{c.nome ?? c.numero}</td>
+                              <td className="py-2 pr-3 text-zinc-600">{c.chamados}</td>
+                              <td className="py-2 pr-3">{pillCliente(c.respMediaMin)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+
+                  <div>
+                    <p className="text-sm font-semibold text-zinc-700 mb-3">Assuntos mais frequentes</p>
+                    {chamados.assuntos.length === 0 ? (
+                      <p className="text-sm text-zinc-400 py-6 text-center">Nenhum assunto identificado pelas palavras-chave.</p>
+                    ) : (
+                      <ul className="space-y-2">
+                        {chamados.assuntos.map((a, i) => (
+                          <li key={a.label} className="flex items-center gap-3 border-b border-zinc-50 pb-2">
+                            <span className="w-5 h-5 rounded-full bg-indigo-50 text-indigo-600 text-xs font-bold flex items-center justify-center shrink-0">
+                              {i + 1}
+                            </span>
+                            <span className="flex-1 text-zinc-700 text-sm">{a.label}</span>
+                            <span className="font-bold text-zinc-900 text-sm">{a.c}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+
+                {chamados.semSuporte > 0 && (
+                  <p className="text-[11px] text-zinc-400">
+                    {chamados.semSuporte} chamado(s) no período não tiveram resposta de suporte (não entram na tabela de atendentes).
+                  </p>
+                )}
+                {chamados.ruidoNaoAtendimento > 0 && (
+                  <p className="text-[11px] text-zinc-400">
+                    {chamados.ruidoNaoAtendimento} conversa(s) foram identificadas como não endereçadas ao suporte (sem resposta e sem menção a um operador) e não entraram na contagem.
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+
           {/* Gráfico: Score de sentimento ao longo do tempo */}
           {stats.historico_sentimento.length > 1 && (
             <ChartCard
@@ -514,11 +738,13 @@ function KpiCard({
   label,
   value,
   valueStyle,
+  sub,
 }: {
   icon: React.ReactNode;
   label: string;
   value: string;
   valueStyle?: React.CSSProperties;
+  sub?: string;
 }) {
   return (
     <div className="bg-white border border-zinc-200 rounded-lg p-4">
@@ -529,6 +755,7 @@ function KpiCard({
       <p className="text-2xl font-bold text-zinc-900" style={valueStyle}>
         {value}
       </p>
+      {sub && <p className="text-xs text-zinc-400 mt-0.5">{sub}</p>}
     </div>
   );
 }

@@ -37,6 +37,7 @@ interface Relatorio {
   totalChamados: number;
   totalResolvidos: number;
   semSuporte: number;
+  ruidoNaoAtendimento: number;
   truncadosPorAcesso: number;
   pctResolvidos: number;
   primeiraRespMediaMin: number;
@@ -402,6 +403,7 @@ export default function RelatorioAtendimentoPage() {
             durante a conexão remota, não entra na conta
             {dados.truncadosPorAcesso > 0 && ` (${dados.truncadosPorAcesso} de ${dados.totalChamados} chamados tiveram a duração ajustada assim)`}.
             {dados.semSuporte > 0 && ` ${dados.semSuporte} chamado(s) no período não tiveram resposta de suporte.`}
+            {dados.ruidoNaoAtendimento > 0 && ` ${dados.ruidoNaoAtendimento} conversa(s) foram identificadas como não endereçadas ao suporte (sem resposta e sem menção a um operador) e não entraram na contagem.`}
           </p>
         </>
       )}

@@ -181,9 +181,18 @@ export async function registrarMensagemEmChamado(
         [chamado.id, label],
       );
     }
-    // Nenhuma keyword bateu — tenta semântica depois (fora da transação,
-    // pois chama API externa de embedding).
-    if (labels.length === 0) assuntosParaClassificarSemantica = p.conteudo;
+    // Nenhuma keyword bateu — tenta IA generativa depois (fora da transação,
+    // pois chama API externa). Só vale a pena se o chamado AINDA não tem
+    // nenhum assunto registrado: senão toda mensagem seguinte sem keyword
+    // ("ok", "obrigado") dispara uma chamada de IA à toa, consumindo a cota
+    // diária compartilhada com as outras features de IA da empresa.
+    if (labels.length === 0) {
+      const jaClassificado = await q1<{ existe: true }>(
+        `SELECT TRUE AS existe FROM whatsapp_chamados_assuntos WHERE chamado_id = $1 LIMIT 1`,
+        [chamado.id],
+      );
+      if (!jaClassificado) assuntosParaClassificarSemantica = p.conteudo;
+    }
   }
 
   return { chamadoId: chamado.id, assuntosParaClassificarSemantica };

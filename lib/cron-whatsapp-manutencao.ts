@@ -1,7 +1,6 @@
-import { query } from "@/lib/db";
 import { fecharChamadosInativos } from "@/lib/chamados-atendimento";
 import { buscarEmpresasComMonitoramento, monitorarGruposDaEmpresa } from "@/lib/monitoramento-grupos";
-import { notificarWhatsappChamadosAtrasados } from "@/lib/whatsapp";
+// notificarWhatsappChamadosAtrasados fica DESATIVADO por enquanto (ver nota abaixo).
 
 // ============================================================
 // Piggyback das 3 rotas de manutenção do WhatsApp (fechar-chamados-whatsapp,
@@ -44,17 +43,11 @@ export async function rodarManutencaoWhatsapp(): Promise<ResultadoManutencaoWhat
     console.error("[cron-whatsapp-manutencao] monitorarGrupos:", e);
   }
 
-  try {
-    const empresas = await query<{ empresa_id: string }>(
-      `SELECT DISTINCT empresa_id FROM whatsapp_instancias WHERE ativo = TRUE AND status = 'conectado'`,
-    );
-    for (const { empresa_id } of empresas) {
-      await notificarWhatsappChamadosAtrasados(empresa_id);
-    }
-  } catch (e: any) {
-    resultado.alertar_atrasados_erro = e?.message ?? String(e);
-    console.error("[cron-whatsapp-manutencao] alertarAtrasados:", e);
-  }
+  // DESATIVADO por enquanto (2026-12-09): esse bloco manda WhatsApp direto
+  // pro CLIENTE avisando que o chamado dele está atrasado — ao testar o
+  // piggyback em produção, disparou mensagem real pra um cliente de forma
+  // inesperada. Religar só depois de revisar critério de atraso/anti-spam
+  // e confirmar com o usuário que o texto/condição estão corretos.
 
   return resultado;
 }
